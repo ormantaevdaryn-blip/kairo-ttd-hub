@@ -10,6 +10,7 @@ local TeleportService = game:GetService("TeleportService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local GuiService = game:GetService("GuiService")
+local CollectionService = game:GetService("CollectionService")
 local okVim, VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end)
 if not okVim then VirtualInputManager = nil end
 
@@ -55,6 +56,9 @@ local CONFIG = {
 	AutoHopRatio = 0.75,         -- прыгать если занято меньше 75% мест (например < 30/40)
 	MinHopGain = 4,              -- минимум на сколько больше игроков должно быть на новом сервере
 	AutoHopInterval = 18,        -- интервал проверки более крупных серверов (сек)
+	RichBuyerMinGems = 10000,    -- от скольких Gems игрок считается реальным покупателем
+	MinRichBuyers = 5,           -- сколько минимум богатых покупателей нужно на сервере
+	PoorServersFile = "kairo_poor_servers.json",
 	VvxHubId = "b38950b8-1946-48ad-82c7-6f9ab07e1219",
 	VvxListId = "f87e010b-1069-4567-b259-f70c9b1cad97",
 	VvxCacheFile = "kairo_vvx_live_cache.json",
@@ -696,6 +700,11 @@ local S = {
 	curListings = 0,
 	topListings = 0,
 	lastSrvPollAt = 0,
+	serverRichBuyers = 0,
+	serverWhales = 0,
+	serverTotalGems = 0,
+	serverScannedCount = 0,
+	lastRichScanAt = 0,
 	lastStatus = "Ready",
 }
 
@@ -3706,6 +3715,139 @@ local function isServerOnCooldown(jobId: string, now: number): boolean
 	return untilT ~= nil and untilT > now
 end
 
+local function getPoorServerMap(): { [string]: number }
+	local out: { [string]: number } = {}
+	if type(readfile) ~= "function" or type(isfile) ~= "function" then return out end
+	pcall(function()
+		if not isfile(CONFIG.PoorServersFile) then return end
+		local dec = HttpService:JSONDecode(readfile(CONFIG.PoorServersFile))
+		if type(dec) ~= "table" then return end
+		local now = os.time()
+		for jid, ts in pairs(dec) do
+			if type(jid) == "string" and tonumber(ts) and (now - (tonumber(ts) :: number)) <= 720 then
+				out[jid] = tonumber(ts) :: number
+			end
+		end
+	end)
+	return out
+end
+
+local function markPoorServer(jobId: string, isPoor: boolean)
+	if type(jobId) ~= "string" or jobId == "" then return end
+	if type(writefile) ~= "function" then return end
+	pcall(function()
+		local map = getPoorServerMap()
+		if isPoor then
+			map[jobId] = os.time()
+		else
+			map[jobId] = nil
+		end
+		writefile(CONFIG.PoorServersFile, HttpService:JSONEncode(map))
+	end)
+end
+
+local function clearPoorServersCache()
+	if type(writefile) == "function" then
+		pcall(writefile, CONFIG.PoorServersFile, "{}")
+	end
+end
+
+local function parseNametagGemsFromBillboard(bb: BillboardGui): number?
+	local gemCand: number? = nil
+	local fallbackCyan: number? = nil
+	for _, d in ipairs(bb:GetDescendants()) do
+		if d:IsA("TextLabel") and d.Visible then
+			local raw = stripRichText(d.Text)
+			local low = raw:lower()
+			if raw ~= "" and not low:find("coin", 1, true) and not low:find("lv", 1, true)
+				and not low:find("#", 1, true) and not low:find("/", 1, true)
+				and not low:find("%", 1, true) and not low:find("rank", 1, true) then
+				local val = parseNumberAbbrev(raw)
+				if val and val >= 0 then
+					local nm = d.Name:lower()
+					local pNm = d.Parent and d.Parent.Name:lower() or ""
+					local isGemNamed = nm:find("gem", 1, true) ~= nil or pNm:find("gem", 1, true) ~= nil
+					if not isGemNamed and d.Parent then
+						for _, sib in ipairs(d.Parent:GetChildren()) do
+							if sib:IsA("ImageLabel") and sib.Name:lower():find("gem", 1, true) then
+								isGemNamed = true
+								break
+							end
+						end
+					end
+					if isGemNamed then
+						if not gemCand or val > gemCand then gemCand = val end
+					else
+						local c = d.TextColor3
+						-- TTD Gems labels are cyan/aqua/ice-blue (B & G noticeably higher than R)
+						if c.B > c.R * 1.15 and c.G >= 0.45 then
+							if not fallbackCyan or val > fallbackCyan then fallbackCyan = val end
+						end
+					end
+				end
+			end
+		end
+	end
+	return gemCand or fallbackCyan
+end
+
+local function scanCurrentServerRichness(): (number, number, number, number)
+	local minRich = tonumber(CONFIG.RichBuyerMinGems) or 10000
+	local rich, whales, totalGems, scanned = 0, 0, 0, 0
+	local byPlayer: { [Player]: number } = {}
+
+	local function handleBillboard(bb: Instance)
+		if not bb:IsA("BillboardGui") then return end
+		local ownerVal = bb:FindFirstChild("OwnerVal")
+		local ownerPlr: Player? = (ownerVal and ownerVal:IsA("ObjectValue") and ownerVal.Value and ownerVal.Value:IsA("Player"))
+			and (ownerVal.Value :: Player)
+			or nil
+		if not ownerPlr then
+			local ch = bb:FindFirstAncestorOfClass("Model")
+			if ch then ownerPlr = Players:GetPlayerFromCharacter(ch) end
+		end
+		if not ownerPlr or ownerPlr == LocalPlayer or byPlayer[ownerPlr] ~= nil then return end
+		local g = parseNametagGemsFromBillboard(bb)
+		if g ~= nil then
+			byPlayer[ownerPlr] = g
+			scanned += 1
+			totalGems += g
+			if g >= minRich then rich += 1 end
+			if g >= 100000 then whales += 1 end
+		end
+	end
+
+	pcall(function()
+		for _, bb in ipairs(CollectionService:GetTagged("OverheadNametag")) do
+			handleBillboard(bb)
+		end
+	end)
+	if scanned < 3 then
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer and byPlayer[plr] == nil and plr.Character then
+				local head = plr.Character:FindFirstChild("Head")
+				if head then
+					for _, ch in ipairs(head:GetChildren()) do
+						if ch:IsA("BillboardGui") then
+							handleBillboard(ch)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	S.serverRichBuyers = rich
+	S.serverWhales = whales
+	S.serverTotalGems = totalGems
+	S.serverScannedCount = scanned
+	if scanned >= 10 then
+		local isPoor = rich < (tonumber(CONFIG.MinRichBuyers) or 5)
+		markPoorServer(game.JobId, isPoor)
+	end
+	return rich, whales, totalGems, scanned
+end
+
 local function pollServerListingsSummary(): (number, number)
 	local curListings, topListings = S.curListings or 0, S.topListings or 0
 	if not (S.framework and S.patchOk) then return curListings, topListings end
@@ -3731,15 +3873,26 @@ local function pollServerListingsSummary(): (number, number)
 	return curListings, topListings
 end
 
-local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { jobId: string, players: number, maxPlayers: number, listings: number, source: string, placeKind: string? } }, string?)
+local PREFERRED_BUYER_REGIONS: { [string]: boolean } = {
+	["United States"] = true,
+	["Germany"] = true,
+	["Netherlands"] = true,
+	["United Kingdom"] = true,
+	["France"] = true,
+	["Canada"] = true,
+}
+
+local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { jobId: string, players: number, maxPlayers: number, listings: number, score: number, region: string, slow: boolean, source: string, placeKind: string? } }, string?)
 	local curPlayers = #Players:GetPlayers()
 	local maxP = math.max(curPlayers + 1, Players.MaxPlayers or 40)
 	local now = os.clock()
 	local curListings, topListings = 0, 0
-	local byId: { [string]: { jobId: string, players: number, maxPlayers: number, listings: number, source: string, placeKind: string? } } = {}
-	local allById: { [string]: { jobId: string, players: number, maxPlayers: number, listings: number, source: string, placeKind: string? } } = {}
+	local poorMap = getPoorServerMap()
+	local curIsPoor = (S.serverScannedCount >= 8 and S.serverRichBuyers < (tonumber(CONFIG.MinRichBuyers) or 5))
+	local byId: { [string]: { jobId: string, players: number, maxPlayers: number, listings: number, score: number, region: string, slow: boolean, source: string, placeKind: string? } } = {}
+	local allById: { [string]: { jobId: string, players: number, maxPlayers: number, listings: number, score: number, region: string, slow: boolean, source: string, placeKind: string? } } = {}
 
-	-- Source 1: Game's native ServersManager_Servers replica (provides live Marketplace `listings` count!)
+	-- Source 1: Game's native ServersManager_Servers replica (scores healthy high-listings US/EU servers above laggy AFK servers)
 	if S.framework and S.patchOk then
 		pcall(function()
 			local repMod = S.framework:WaitForModule("Replicate")
@@ -3762,23 +3915,40 @@ local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { job
 			S.topListings = topListings
 
 			for _, v in pairs(list) do
-				if type(v) == "table" and type(v.jobid) == "string" and v.jobid ~= "" and v.jobid ~= game.JobId and not isServerOnCooldown(v.jobid, now) then
+				if type(v) == "table" and type(v.jobid) == "string" and v.jobid ~= "" and v.jobid ~= game.JobId
+					and not isServerOnCooldown(v.jobid, now) and not poorMap[v.jobid] then
 					local pc = tonumber(v.players) or 0
 					local lst = tonumber(v.listings or v.Listings or v.marketplace) or 0
+					local loc = tostring(v.location or "")
+					local fps = tonumber(v.fps)
+					local ping = tonumber(v.ping) or 0
+					local isSlow = (fps ~= nil and fps < 40) or (ping > 450 and ping < 999999)
+					local score = lst
+						+ (PREFERRED_BUYER_REGIONS[loc] and 80 or 0)
+						+ (isSlow and -100 or 20)
+						+ math.floor(pc * 0.5)
 					local entry = {
 						jobId = v.jobid,
 						players = pc,
 						maxPlayers = maxP,
 						listings = lst,
+						score = score,
+						region = loc,
+						slow = isSlow,
 						source = "native",
 						placeKind = placeKind,
 					}
-					if allowFull and pc >= 1 and (curListings == 0 or lst > curListings) then
+					if allowFull and pc >= 25 and lst >= 120 then
 						allById[v.jobid] = entry
 					end
+					-- When current server has no gem buyers (or manual full-hop), allow any healthy populated server (>= 120 listings) NOT in poorMap!
 					local okServer = allowFull
-						and (pc >= 1 and (curListings > 0 and lst > curListings or (curListings == 0 and (lst > 0 or pc >= math.max(1, math.floor(maxP * 0.50))))))
-						or (pc < maxP and ((curListings > 0 and lst >= (curListings + 6)) or (curListings == 0 and pc >= (curPlayers + minGain))))
+						and (pc >= 25 and lst >= 120 and (not isSlow or lst >= 260))
+						or (pc < maxP and pc >= 25 and not isSlow and (
+							(curIsPoor and lst >= 140)
+							or (curListings > 0 and lst >= (curListings + 6))
+							or (curListings == 0 and pc >= (curPlayers + minGain))
+						))
 					if okServer then
 						byId[v.jobid] = entry
 					end
@@ -3787,13 +3957,14 @@ local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { job
 		end)
 	end
 
-	-- Source 2: Roblox Public Servers API fallback only when no native list exists (never when curListings > 0!)
-	if curListings == 0 and next(byId) == nil and (not allowFull or next(allById) == nil) then
+	-- Source 2: Roblox Public Servers API fallback only when native list returned zero servers
+	if next(byId) == nil and next(allById) == nil and curListings == 0 then
 		local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100", game.PlaceId)
 		local dec = httpGetJson(url)
 		if type(dec) == "table" and type(dec.data) == "table" then
 			for _, srv in ipairs(dec.data) do
-				if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" and srv.id ~= game.JobId and not isServerOnCooldown(srv.id, now) then
+				if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" and srv.id ~= game.JobId
+					and not isServerOnCooldown(srv.id, now) and not poorMap[srv.id] then
 					local pc = tonumber(srv.playing) or 0
 					local mp = tonumber(srv.maxPlayers) or maxP
 					local entry = {
@@ -3801,6 +3972,9 @@ local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { job
 						players = pc,
 						maxPlayers = mp,
 						listings = 0,
+						score = pc,
+						region = "?",
+						slow = false,
 						source = "roblox_api",
 						placeKind = nil,
 					}
@@ -3821,16 +3995,13 @@ local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { job
 	for _, entry in pairs(chosenMap) do
 		table.insert(out, entry)
 	end
-	-- Prioritize highest Marketplace listings count first, then players count
 	table.sort(out, function(a, b)
+		if a.score ~= b.score then return a.score > b.score end
 		if a.listings ~= b.listings then return a.listings > b.listings end
 		return a.players > b.players
 	end)
 	if #out == 0 then
-		if curListings > 0 and curListings >= topListings then
-			return out, string.format("Топ-1 по товару (%dL)", curListings)
-		end
-		return out, allowFull and string.format("Top >%dL full, retrying...", curListings) or string.format("No open server >%dL", curListings)
+		return out, allowFull and "All non-poor servers tried; refreshing..." or string.format("No open non-poor server found (Rich=%d)", S.serverRichBuyers)
 	end
 	return out, nil
 end
@@ -3912,8 +4083,10 @@ local function toggleContinuousHop()
 	S.hopping = true
 	S.hopAttempt = 0
 	S.failedJobUntil = {}
+	-- Clicking Hop Srv manually means user isn't happy with buyers on current server -> remember it as skipped for 12m
+	markPoorServer(game.JobId, true)
 	local queued = queueSelfOnTeleport()
-	logMsg("[HOP] Continuous top-Marketplace hop ON" .. (queued and " (auto-reload queued)" or ""))
+	logMsg("[HOP] Searching rich buyer server..." .. (queued and " (auto-reload queued)" or ""))
 	if updateUI then pcall(updateUI, true) end
 
 	task.spawn(function()
@@ -3924,15 +4097,10 @@ local function toggleContinuousHop()
 
 			local candidates, errMsg = findCrowdedServers(0, true)
 			if #candidates == 0 then
-				if S.curListings > 0 and S.curListings >= S.topListings then
-					S.continuousHop = false
-					S.hopping = false
-					logMsg(string.format("[HOP] Вы уже на Топ-1 сервере (%dL)", S.curListings))
-					if updateUI then pcall(updateUI, true) end
-					break
-				end
 				S.failedJobUntil = {}
-				logMsg("[HOP] " .. tostring(errMsg or "Retrying top Marketplace servers..."))
+				clearPoorServersCache()
+				markPoorServer(game.JobId, true)
+				logMsg("[HOP] " .. tostring(errMsg or "Resetting visited list & retrying..."))
 				local wt = 0
 				while wt < 1.2 and S.continuousHop and not RUN.cancelled do
 					task.wait(0.15)
@@ -3943,8 +4111,8 @@ local function toggleContinuousHop()
 
 			local best = candidates[1]
 			S.failedJobUntil[best.jobId] = os.clock() + 10
-			logMsg(string.format("[HOP #%d] Trying %d listings | %d/%d (%s)...",
-				S.hopAttempt, best.listings, best.players, best.maxPlayers, best.source))
+			logMsg(string.format("[HOP #%d] %s | %dL | %d/%d...",
+				S.hopAttempt, best.region ~= "" and best.region or best.source, best.listings, best.players, best.maxPlayers))
 
 			local attemptDone = false
 			local failConn: RBXScriptConnection? = nil
@@ -4711,6 +4879,10 @@ updateUI = function(skipStatsRefresh: boolean?)
 		S.lastSrvPollAt = os.clock()
 		pollServerListingsSummary()
 	end
+	if os.clock() - (S.lastRichScanAt or 0) >= 3.0 then
+		S.lastRichScanAt = os.clock()
+		scanCurrentServerRichness()
+	end
 	local curP = #Players:GetPlayers()
 	local maxP = math.max(curP, Players.MaxPlayers or 40)
 
@@ -4719,10 +4891,10 @@ updateUI = function(skipStatsRefresh: boolean?)
 	coinsValLbl.Text = formatCompact(S.currentCoins)
 	coinsSubLbl.Text = "+" .. formatCompact(S.coinsEarned) .. " session"
 	boothValLbl.Text = string.format("%d / %d", S.listedCount, S.listedMaxSlots)
-	local mktInfo = (S.curListings > 0)
-		and ((S.curListings >= S.topListings) and string.format("TOP1 %dL", S.curListings) or string.format("%d/%dL", S.curListings, S.topListings))
-		or (S.atBooth and "SELL UI" or "IDLE")
-	boothSubLbl.Text = string.format("%d/%d • %s", curP, maxP, mktInfo)
+	local richTag = (S.serverScannedCount > 0)
+		and string.format("R:%d (%s)", S.serverRichBuyers, formatCompact(S.serverTotalGems))
+		or ((S.curListings > 0) and (S.curListings .. "L") or (S.atBooth and "SELL UI" or "IDLE"))
+	boothSubLbl.Text = string.format("%d/%d • %s", curP, maxP, richTag)
 	smoothSet(boothValLbl, { TextColor3 = S.atBooth and Color3.fromRGB(74, 222, 128) or C_TEXT }, 0.18)
 
 	local vvxTag = S.vvxCount > 0
@@ -4943,12 +5115,19 @@ task.spawn(function()
 				task.wait(1.5)
 			end
 		end)
-		-- Auto-Hop watcher: hops when idle (no active booth/slots) to a server with higher Marketplace listings
+		-- Auto-Hop watcher: scans live player Gems overhead; skips broke/AFK servers until a server with real Gem buyers is found
 		task.spawn(function()
-			task.wait(4.0)
+			task.wait(6.0)
 			while not RUN.cancelled do
 				if CONFIG.AutoHopEnabled and not S.hopping and not S.running and not S.atBooth and S.listedCount == 0 then
-					hopToLargerServer(false)
+					local rich, _, totG, scanned = scanCurrentServerRichness()
+					local minR = tonumber(CONFIG.MinRichBuyers) or 5
+					local curP = #Players:GetPlayers()
+					local maxP = math.max(curP + 1, Players.MaxPlayers or 40)
+					if (scanned >= 10 and rich < minR) or (curP < math.floor(maxP * (tonumber(CONFIG.AutoHopRatio) or 0.75))) then
+						logMsg(string.format("[HOP] Broke/low buyers (Rich=%d/%d, %sG) -> hopping...", rich, minR, formatCompact(totG)))
+						hopToLargerServer(false)
+					end
 				end
 				task.wait(tonumber(CONFIG.AutoHopInterval) or 18)
 			end
