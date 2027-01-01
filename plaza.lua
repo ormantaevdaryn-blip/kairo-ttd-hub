@@ -4322,7 +4322,7 @@ end
 -- ============================================================================
 -- KAIRO PLAZA • MODULAR ANIMATED HUD (log-free, smooth tweens, Anti-AFK)
 -- ============================================================================
-do
+local function buildHud()
 local sg = Instance.new("ScreenGui")
 sg.Name = GUI_NAME
 sg.ResetOnSpawn = false
@@ -5088,6 +5088,7 @@ task.spawn(function()
 	end
 end)
 end
+buildHud()
 
 -- Anti-AFK (prevents 20-minute Roblox idle kick via Idled hook + 150s proactive reset)
 local function performAntiAfkNudge()
