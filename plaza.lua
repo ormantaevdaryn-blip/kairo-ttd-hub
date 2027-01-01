@@ -54,6 +54,9 @@ local CONFIG = {
 	AutoHopRatio = 0.75,         -- прыгать если занято меньше 75% мест (например < 30/40)
 	MinHopGain = 4,              -- минимум на сколько больше игроков должно быть на новом сервере
 	AutoHopInterval = 18,        -- интервал проверки более крупных серверов (сек)
+	VvxHubId = "b38950b8-1946-48ad-82c7-6f9ab07e1219",
+	VvxListId = "f87e010b-1069-4567-b259-f70c9b1cad97",
+	VvxCacheFile = "kairo_vvx_live_cache.json",
 	SaveFile = "kairo_plaza_seller_v3.json",
 	BlockedRemotes = {
 		["Test Remotes [Don't Fire/Invoke Them Or You Will Be Kicked]"] = true,
@@ -663,6 +666,11 @@ local S = {
 	cachedSlotLabel = nil :: TextLabel?,
 	skipCardRefs = {} :: { [Instance]: string },
 	lastCardsSnapshot = {} :: { [string]: { count: number, usedIdx: number } },
+	liveVvxByNorm = {} :: { [string]: { name: string, category: string, v: number, dv: number, sv: number, dsv: number } },
+	vvxCount = 0,
+	vvxDupedCount = 0,
+	vvxSource = "local",
+	vvxLoading = false,
 	busyListing = false,
 	lastStatsRefreshAt = 0,
 	lastRepriceCheckAt = 0,
@@ -913,24 +921,242 @@ local function getListedUidSet(data: any): { [any]: boolean }
 	return set
 end
 
-local function computeListingPrice(itemId: string, rarity: string, shiny: boolean): (number, number, string)
-	local p = PRICES[itemId]
-	local base = 0
-	local source = "rarity"
-	if p then
-		if shiny and (p.sv or 0) > 0 then
-			base = p.sv
-			source = "shiny_market"
-		elseif (p.v or 0) > 0 then
-			base = shiny and math.floor(p.v * 2.5) or p.v
-			source = shiny and "base_x2.5" or "market"
+local function normUnitName(s: any): string
+	return tostring(s or ""):gsub("<[^>]+>", ""):lower():gsub("^shiny%s+", ""):gsub("[%s%p]+", "")
+end
+
+local function httpGetRaw(url: string, headers: { [string]: string }?): (string?, number?)
+	local reqFn = (type(request) == "function" and request)
+		or (type(http_request) == "function" and http_request)
+		or (syn and type(syn.request) == "function" and syn.request)
+		or nil
+	if reqFn then
+		local ok, res = pcall(reqFn, {
+			Url = url,
+			Method = "GET",
+			Headers = headers or {},
+		})
+		if ok and type(res) == "table" and type(res.Body) == "string" then
+			return res.Body, tonumber(res.StatusCode)
 		end
 	end
+	local okG, raw = pcall(function() return game:HttpGet(url) end)
+	if okG and type(raw) == "string" then
+		return raw, 200
+	end
+	return nil, nil
+end
+
+local function httpGetJson(url: string, headers: { [string]: string }?): any
+	local body, status = httpGetRaw(url, headers)
+	if not body or (status and status >= 400) then return nil end
+	local okD, dec = pcall(function() return HttpService:JSONDecode(body) end)
+	return okD and dec or nil
+end
+
+local function extractVvxNumber(rawVal: any): number
+	if type(rawVal) == "number" then
+		return math.max(0, math.floor(rawVal))
+	elseif type(rawVal) == "table" then
+		local lo = tonumber(rawVal.low) or tonumber(rawVal.min) or 0
+		local hi = tonumber(rawVal.high) or tonumber(rawVal.max) or lo
+		if lo > 0 and hi >= lo then
+			return math.floor(lo + (hi - lo) * 0.35)
+		end
+		return math.max(0, math.floor(lo > 0 and lo or hi))
+	elseif type(rawVal) == "string" then
+		local txt = rawVal:lower():gsub(",", ""):gsub("%s+", "")
+		local a, sa, b, sb = txt:match("([%d%.]+)([kmb]?)[%-%–]+([%d%.]+)([kmb]?)")
+		local function parsePart(ns: string?, sf: string?): number
+			local v = tonumber(ns) or 0
+			if sf == "k" then v *= 1e3 elseif sf == "m" then v *= 1e6 elseif sf == "b" then v *= 1e9 end
+			return v
+		end
+		if a and b then
+			local lo, hi = parsePart(a, sa), parsePart(b, sb)
+			if lo > 0 and hi >= lo then return math.floor(lo + (hi - lo) * 0.35) end
+			return math.max(0, math.floor(math.max(lo, hi)))
+		end
+		local nStr, suf = txt:match("([%d%.]+)([kmb]?)")
+		if nStr then return math.max(0, math.floor(parsePart(nStr, suf))) end
+	end
+	return 0
+end
+
+local function applyVvxItems(items: { any }, sourceLabel: string): number
+	local map: { [string]: { name: string, category: string, v: number, dv: number, sv: number, dsv: number } } = {}
+	local cnt, dupedCnt = 0, 0
+	for _, it in ipairs(items) do
+		if type(it) == "table" and type(it.name) == "string" and it.name ~= "" then
+			local fields = {}
+			if type(it.displayFields) == "table" then
+				for _, df in ipairs(it.displayFields) do
+					if type(df) == "table" and type(df.id) == "string" then
+						fields[df.id] = extractVvxNumber(df.value)
+					end
+				end
+			end
+			if type(it.rawValues) == "table" then
+				for _, fk in ipairs({ "value", "dupedValue", "shinyValue", "shinyDuped" }) do
+					if (fields[fk] or 0) <= 0 and it.rawValues[fk] ~= nil then
+						fields[fk] = extractVvxNumber(it.rawValues[fk])
+					end
+				end
+			end
+			local v = fields.value or 0
+			local dv = fields.dupedValue or 0
+			local sv = fields.shinyValue or 0
+			local dsv = fields.shinyDuped or 0
+			-- Protect basic/cheap Legendary overrides (Speaker Van / Lifeguard Speakerman) from anomalous website rows if needed
+			local key = normUnitName(it.name)
+			if key ~= "" and (v > 0 or dv > 0 or sv > 0 or dsv > 0) then
+				map[key] = {
+					name = it.name,
+					category = tostring(it.category or ""),
+					v = v,
+					dv = dv,
+					sv = sv,
+					dsv = dsv,
+				}
+				cnt += 1
+				if dv > 0 or dsv > 0 then dupedCnt += 1 end
+			end
+		end
+	end
+	if cnt >= 20 then
+		S.liveVvxByNorm = map
+		S.vvxCount = cnt
+		S.vvxDupedCount = dupedCnt
+		S.vvxSource = sourceLabel
+	end
+	return cnt
+end
+
+local function loadVvxCacheFromDisk(): boolean
+	if type(readfile) ~= "function" or type(isfile) ~= "function" then return false end
+	local ok, loaded = pcall(function()
+		if not isfile(CONFIG.VvxCacheFile) then return false end
+		local dec = HttpService:JSONDecode(readfile(CONFIG.VvxCacheFile))
+		if type(dec) == "table" and type(dec.items) == "table" and #dec.items > 0 then
+			return applyVvxItems(dec.items, "cache") > 0
+		end
+		return false
+	end)
+	return ok and loaded == true
+end
+
+local function fetchVaultedLivePrices(forceDiscover: boolean?): (boolean, number)
+	if S.vvxLoading then return false, S.vvxCount end
+	S.vvxLoading = true
+	local okFetch, countRes = pcall(function()
+		local hubId = CONFIG.VvxHubId
+		local listId = CONFIG.VvxListId
+		local function tryLive(hId: string, lId: string)
+			local u = string.format(
+				"https://ttd.vaultedvaluesx.com/api/value-lists/live?hubId=%s&listId=%s&surface=default",
+				tostring(hId), tostring(lId)
+			)
+			return httpGetJson(u, { ["x-vvx-live-shape"] = "shared-variants" })
+		end
+
+		local dec = (not forceDiscover) and tryLive(hubId, listId) or nil
+		if type(dec) ~= "table" or type(dec.items) ~= "table" then
+			-- Auto-discover current hubId & listId from https://ttd.vaultedvaluesx.com/value-list HTML
+			local html = httpGetRaw("https://ttd.vaultedvaluesx.com/value-list")
+			if html then
+				local newHub = html:match("hubId[^a-zA-Z0-9_%-]+([0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+)")
+				local newList = html:match("listId[^a-zA-Z0-9_%-]+([0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+)")
+				if newHub and newList then
+					CONFIG.VvxHubId = newHub
+					CONFIG.VvxListId = newList
+					dec = tryLive(newHub, newList)
+				end
+			end
+		end
+
+		if type(dec) == "table" and type(dec.items) == "table" and #dec.items > 0 then
+			local n = applyVvxItems(dec.items, "live")
+			if n > 0 and type(writefile) == "function" then
+				pcall(function()
+					local compact = {}
+					for _, it in ipairs(dec.items) do
+						if type(it) == "table" and it.name then
+							table.insert(compact, {
+								name = it.name,
+								category = it.category,
+								displayFields = it.displayFields,
+								rawValues = it.rawValues,
+							})
+						end
+					end
+					writefile(CONFIG.VvxCacheFile, HttpService:JSONEncode({ ts = os.time(), items = compact }))
+				end)
+			end
+			return n
+		end
+		return 0
+	end)
+	S.vvxLoading = false
+	local n = okFetch and tonumber(countRes) or 0
+	if n > 0 then
+		logMsg(string.format("[VVX] Synced %d live prices (%d with Duped) from vaultedvaluesx.com", n, S.vvxDupedCount))
+		return true, n
+	end
+	return false, S.vvxCount
+end
+
+local function computeListingPrice(itemId: string, rarity: string, shiny: boolean, duped: boolean?, unitName: string?): (number, number, string)
+	local p = PRICES[itemId]
+	local lookupKey = normUnitName(unitName or (p and p.n) or itemId)
+	local live = S.liveVvxByNorm[lookupKey]
+
+	local v = (live and live.v > 0 and live.v) or (p and p.v or 0)
+	local dv = (live and live.dv or 0)
+	local sv = (live and live.sv > 0 and live.sv) or (p and p.sv or 0)
+	local dsv = (live and live.dsv or 0)
+
+	local base = 0
+	local source = live and "vvx_live" or (p and "builtin" or "rarity")
+
+	if shiny and duped then
+		if dsv > 0 then
+			base = dsv
+			source = source .. "_shiny_duped"
+		elseif sv > 0 then
+			base = math.floor(sv * 0.35)
+			source = source .. "_sv_duped"
+		elseif dv > 0 then
+			base = math.floor(dv * 2.0)
+			source = source .. "_dv_x2"
+		elseif v > 0 then
+			base = math.floor(v * 0.90)
+		end
+	elseif duped then
+		if dv > 0 then
+			base = dv
+			source = source .. "_duped"
+		elseif v > 0 then
+			base = math.floor(v * 0.45)
+			source = source .. "_duped_est"
+		end
+	elseif shiny then
+		if sv > 0 then
+			base = sv
+			source = source .. "_shiny"
+		elseif v > 0 then
+			base = math.floor(v * 2.5)
+			source = source .. "_shiny_x2.5"
+		end
+	else
+		if v > 0 then
+			base = v
+		end
+	end
+
 	if base <= 0 then
 		base = CONFIG.FallbackByRarity[rarity] or 100
 		if shiny then base *= 2 end
-	else
-		source = source
+		if duped then base = math.floor(base * 0.45) end
 	end
 	local target = roundNaturalPrice(base * (tonumber(CONFIG.PriceMultiplier) or 0.95), tonumber(CONFIG.MinPrice) or 100)
 	return target, base, source
@@ -947,6 +1173,12 @@ local function auditInventory(): ({ any }, { any })
 		end
 	end
 
+	local cdKeys = type(S.inventory.CopyDataKeys) == "table" and S.inventory.CopyDataKeys or {}
+	local kShiney = cdKeys.Shiney or cdKeys.Shiny or "SH"
+	local kDuped = cdKeys.Duped or "DP"
+	local kLocked = cdKeys.Locked or "LK"
+	local kDevLock = cdKeys.DevLocked
+
 	local okAll, all = pcall(S.inventory.GetAllCopies, { "Troops" })
 	if not okAll or type(all) ~= "table" then return {}, {} end
 
@@ -957,9 +1189,22 @@ local function auditInventory(): ({ any }, { any })
 			local cat, itemId, uid, copyData = row[1], tostring(row[2] or ""), row[3], row[4]
 			if cat == "Troops" and itemId ~= "" and uid ~= nil and not listedUids[uid] and not CONFIG.IgnoreUnitIds[itemId] then
 				if not (CONFIG.SkipEquipped and equippedSet[uid]) then
-					local locked = type(copyData) == "table" and copyData.Locked == true
+					local locked = type(copyData) == "table" and (
+						copyData[kLocked] == true
+						or (kDevLock and copyData[kDevLock] == true)
+						or copyData.Locked == true
+					)
 					if not locked then
-						local shiny = type(copyData) == "table" and copyData.Shiny == true
+						local shiny = type(copyData) == "table" and (
+							copyData[kShiney] == true
+							or copyData.SH == true
+							or copyData.Shiny == true
+						)
+						local duped = type(copyData) == "table" and (
+							copyData[kDuped] == true
+							or copyData.DP == true
+							or copyData.Duped == true
+						)
 						local pInfo = PRICES[itemId]
 						local rarity = (pInfo and pInfo.r) or (type(copyData) == "table" and tostring(copyData.Rarity or "Basic")) or "Basic"
 						local name = (pInfo and pInfo.n) or itemId
@@ -977,7 +1222,7 @@ local function auditInventory(): ({ any }, { any })
 								end
 							end
 						end
-						local price, marketBase, src = computeListingPrice(itemId, rarity, shiny)
+						local price, marketBase, src = computeListingPrice(itemId, rarity, shiny, duped, name)
 						local entry = {
 							uid = uid,
 							category = cat,
@@ -985,6 +1230,7 @@ local function auditInventory(): ({ any }, { any })
 							name = name,
 							rarity = rarity,
 							shiny = shiny,
+							duped = duped,
 							price = price,
 							marketBase = marketBase,
 							source = src,
@@ -1392,8 +1638,8 @@ local function findSellForPriceBox(modal: Instance): TextBox?
 	return bestBox
 end
 
-local function scanGuiForSellUnitModal(gui: ScreenGui): (GuiObject?, TextBox?, GuiObject?, GuiObject?, number?, string?)
-	if not gui or not gui.Parent or not gui.Enabled then return nil, nil, nil, nil, nil, nil end
+local function scanGuiForSellUnitModal(gui: ScreenGui): (GuiObject?, TextBox?, GuiObject?, GuiObject?, number?, string?, boolean?, boolean?)
+	if not gui or not gui.Parent or not gui.Enabled then return nil, nil, nil, nil, nil, nil, nil, nil end
 	local putBtn: GuiObject? = nil
 	local cancelBtn: GuiObject? = nil
 	local lowestTitle: GuiObject? = nil
@@ -1441,21 +1687,29 @@ local function scanGuiForSellUnitModal(gui: ScreenGui): (GuiObject?, TextBox?, G
 					end
 					local uName: string? = nil
 					local bestFallbackName: string? = nil
+					local modalShiny = false
+					local modalDuped = false
 					local modalLeft = (modal :: GuiObject).AbsolutePosition.X + (modal :: GuiObject).AbsoluteSize.X * 0.52
 					for _, lbl in ipairs(modal:GetDescendants()) do
 						if lbl:IsA("TextLabel") and isActuallyVisible(lbl) then
 							local txt = stripRichText(lbl.Text)
 							local low = txt:lower()
-							local baseLow = low:gsub("^shiny%s+", "")
-							if PRICES_BY_LOWER_NAME[low] or PRICES_BY_LOWER_NAME[baseLow] then
-								uName = PRICES_BY_LOWER_NAME[low] and PRICES_BY_LOWER_NAME[low].info.n or PRICES_BY_LOWER_NAME[baseLow].info.n
-								break
+							if low == "duped" or low == "dupe" or low:find("duped", 1, true) then
+								modalDuped = true
 							end
-							if not bestFallbackName and lbl.AbsolutePosition.X < modalLeft and #txt >= 4 then
+							if low == "shiny" or low:match("^shiny%s+") then
+								modalShiny = true
+							end
+							local baseLow = low:gsub("^shiny%s+", "")
+							if not uName and (PRICES_BY_LOWER_NAME[low] or PRICES_BY_LOWER_NAME[baseLow]) then
+								uName = PRICES_BY_LOWER_NAME[low] and PRICES_BY_LOWER_NAME[low].info.n or PRICES_BY_LOWER_NAME[baseLow].info.n
+							end
+							if not uName and not bestFallbackName and lbl.AbsolutePosition.X < modalLeft and #txt >= 4 then
 								local isNoise = low == "sell unit" or low == "exclusive" or low == "celestial"
 									or low == "ultimate" or low == "godly" or low == "mythic"
 									or low == "legendary" or low == "epic" or low == "rare" or low == "uncommon" or low == "basic"
-									or low == "shiny" or low == "put on sale" or low == "cancel" or low == "n/a"
+									or low == "shiny" or low == "duped" or low == "dupe" or low == "signed"
+									or low == "put on sale" or low == "cancel" or low == "n/a"
 									or low:find("sell for", 1, true) ~= nil or low:find("lowest", 1, true) ~= nil
 									or low:find("gem", 1, true) ~= nil or low:match("^[%+%-]?[%d%.,kmbx%s]+$") ~= nil
 									or low:match("^lv%.?%s*%d+") ~= nil
@@ -1466,13 +1720,13 @@ local function scanGuiForSellUnitModal(gui: ScreenGui): (GuiObject?, TextBox?, G
 						end
 					end
 					if not uName then uName = bestFallbackName end
-					return modal :: GuiObject, box, putBtn, cancelBtn, lowestVal, uName
+					return modal :: GuiObject, box, putBtn, cancelBtn, lowestVal, uName, modalShiny, modalDuped
 				end
 			end
 			modal = modal.Parent
 		end
 	end
-	return nil, nil, nil, nil, nil, nil
+	return nil, nil, nil, nil, nil, nil, nil, nil
 end
 
 local function findListingConfirmModal(): (GuiObject?, GuiObject?, GuiObject?, number?)
@@ -1698,13 +1952,13 @@ local function dismissOkayPopupIfAny(): (string?, string?)
 	return nil, nil
 end
 
-local function findSellUnitModal(): (GuiObject?, TextBox?, GuiObject?, GuiObject?, number?, string?)
+local function findSellUnitModal(): (GuiObject?, TextBox?, GuiObject?, GuiObject?, number?, string?, boolean?, boolean?)
 	local cached = S.cachedMpGui
 	if cached and cached.Parent == PlayerGui and cached.Enabled then
-		local m, b, p, c, lv, un = scanGuiForSellUnitModal(cached)
-		if m then return m, b, p, c, lv, un end
+		local m, b, p, c, lv, un, ms, md = scanGuiForSellUnitModal(cached)
+		if m then return m, b, p, c, lv, un, ms, md end
 	end
-	return nil, nil, nil, nil, nil, nil
+	return nil, nil, nil, nil, nil, nil, nil, nil
 end
 
 local function scanGuiForMarketplace(gui: ScreenGui): (GuiObject?, GuiObject?)
@@ -1951,7 +2205,9 @@ end
 local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 	local mult = tonumber(CONFIG.PriceMultiplier) or 0.90
 	local minP = tonumber(CONFIG.MinPrice) or 10
-	local chosen: number
+	local marketTarget = math.max(minP, unit.price or minP)
+	local chosen: number = marketTarget
+
 	if CONFIG.PriceMode == "beat_lowest" and lowestVal and lowestVal > 0 then
 		local p = math.floor(lowestVal * mult)
 		if p >= lowestVal then p = lowestVal - 1 end
@@ -1959,9 +2215,17 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 			p = math.floor(p / 10) * 10
 			if p >= lowestVal then p = lowestVal - 10 end
 		end
-		chosen = math.max(minP, p)
-	else
-		chosen = math.max(minP, unit.price or minP)
+		p = math.max(minP, p)
+
+		if unit.duped then
+			-- Duped unit must never be listed above VaultedValuesX Duped market price (server lowest often shows non-duped!)
+			chosen = math.min(p, marketTarget)
+		elseif unit.shiny and (unit.marketBase or 0) > 0 and lowestVal < math.floor((unit.marketBase :: number) * 0.25) then
+			-- Guard Shiny unit if server lowest only reflects cheap Regular copy
+			chosen = marketTarget
+		else
+			chosen = p
+		end
 	end
 
 	local ov = unit and unit.uid and S.priceOverrideByUid[unit.uid] or nil
@@ -2031,10 +2295,6 @@ local function waitForSearchSettle(scroller: ScrollingFrame, prevSig: string): {
 		end
 	end
 	return cards
-end
-
-local function normUnitName(s: any): string
-	return stripRichText(s):lower():gsub("^shiny%s+", ""):gsub("[%s%p]+", "")
 end
 
 local function isCardLockedOrKnownMismatch(card: GuiObject, unit: any): boolean
@@ -2173,7 +2433,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 
 		closeAllBlockingModals(0.35)
 
-		local openedModal, priceBox, putBtn, cancelBtn, lowestVal, modalName = nil, nil, nil, nil, nil, nil
+		local openedModal, priceBox, putBtn, cancelBtn, lowestVal, modalName, modalShiny, modalDuped = nil, nil, nil, nil, nil, nil, nil, nil
 		local okOpen = clickGuiObj(card, function()
 			return findSellUnitModal() ~= nil or findOkayPopup() ~= nil
 		end, false, false)
@@ -2192,7 +2452,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		end
 
 		if okOpen then
-			openedModal, priceBox, putBtn, cancelBtn, lowestVal, modalName = findSellUnitModal()
+			openedModal, priceBox, putBtn, cancelBtn, lowestVal, modalName, modalShiny, modalDuped = findSellUnitModal()
 		end
 		if not openedModal or not priceBox or not putBtn then
 			local diag = string.format("cards=%d #%d %s %.0fx%.0f", #cards, cardIdx, card.ClassName, card.AbsoluteSize.X, card.AbsoluteSize.Y)
@@ -2213,29 +2473,34 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			end
 		end
 
+		local realShiny = (modalShiny == true) or (unit.shiny == true and modalShiny == nil)
+		local realDuped = (modalDuped == true) or (unit.duped == true and modalDuped == nil)
 		local effectiveUnit = unit
 		local activeName = modalName or unit.name
-		if modalName then
-			local matched = PRICES_BY_LOWER_NAME[modalName:lower()]
-			if matched then
-				local modalPrice, modalBase = computeListingPrice(matched.id, matched.info.r, unit.shiny)
-				if modalBase > 0 and modalBase < (tonumber(CONFIG.TrashGemThreshold) or 1000) then
-					S.skipCardRefs[card] = unit.name
-					if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end, true, true) end
-					closeAllBlockingModals(0.40)
-					return false, "Skipped cheap unit (" .. modalName .. ")"
-				end
-				effectiveUnit = {
-					uid = unit.uid,
-					category = unit.category,
-					itemId = matched.id,
-					name = matched.info.n,
-					rarity = matched.info.r,
-					shiny = unit.shiny,
-					price = modalPrice,
-					marketBase = modalBase,
-				}
+		if modalName or (realShiny ~= unit.shiny) or (realDuped ~= unit.duped) then
+			local baseLow = stripRichText(activeName):lower():gsub("^shiny%s+", "")
+			local matched = PRICES_BY_LOWER_NAME[baseLow]
+			local rId = matched and matched.id or unit.itemId
+			local rRarity = matched and matched.info.r or unit.rarity
+			local rName = matched and matched.info.n or activeName
+			local modalPrice, modalBase = computeListingPrice(rId, rRarity, realShiny, realDuped, rName)
+			if modalBase > 0 and modalBase < (tonumber(CONFIG.TrashGemThreshold) or 1000) then
+				S.skipCardRefs[card] = unit.name
+				if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end, true, true) end
+				closeAllBlockingModals(0.40)
+				return false, "Skipped cheap unit (" .. rName .. ")"
 			end
+			effectiveUnit = {
+				uid = unit.uid,
+				category = unit.category,
+				itemId = rId,
+				name = rName,
+				rarity = rRarity,
+				shiny = realShiny,
+				duped = realDuped,
+				price = modalPrice,
+				marketBase = modalBase,
+			}
 		end
 
 		local targetPrice = computeQuickPriceForModal(effectiveUnit, lowestVal)
@@ -2383,11 +2648,12 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		S.skipCardRefs[card] = unit.name
 		S.lastCardsSnapshot[unit.name] = { count = #cards, usedIdx = cardIdx }
 
+		local tagNote = (realShiny and " ★" or "") .. (realDuped and " [DUPED]" or "")
 		local lowNote = lowestVal and ("lowest=" .. formatCompact(lowestVal)) or "lowest=N/A"
 		if confirmedSlot then
-			return true, string.format("%s -> Listed %s Gems (%s)", activeName, formatCompact(targetPrice), lowNote)
+			return true, string.format("%s%s -> Listed %s Gems (%s)", activeName, tagNote, formatCompact(targetPrice), lowNote)
 		end
-		return true, string.format("%s -> Submitted %s Gems (%s)", activeName, formatCompact(targetPrice), lowNote)
+		return true, string.format("%s%s -> Submitted %s Gems (%s)", activeName, tagNote, formatCompact(targetPrice), lowNote)
 	end
 	return false, "Skipped (" .. tostring(unit.name) .. ": no matching un-listed copy)"
 end
@@ -2642,26 +2908,6 @@ end
 -- ============================================================================
 -- SERVER AUTO-HOP TO LARGEST POPULATED PLAZA SERVER
 -- ============================================================================
-local function httpGetJson(url: string): any
-	local reqFn = (type(request) == "function" and request)
-		or (type(http_request) == "function" and http_request)
-		or (syn and type(syn.request) == "function" and syn.request)
-		or nil
-	local body: string? = nil
-	if reqFn then
-		local ok, res = pcall(reqFn, { Url = url, Method = "GET" })
-		if ok and type(res) == "table" and tonumber(res.StatusCode) == 200 and type(res.Body) == "string" then
-			body = res.Body
-		end
-	else
-		local ok, raw = pcall(function() return game:HttpGet(url) end)
-		if ok and type(raw) == "string" then body = raw end
-	end
-	if not body then return nil end
-	local okD, dec = pcall(function() return HttpService:JSONDecode(body) end)
-	return okD and dec or nil
-end
-
 local function findBestLargerServer(minGain: number): ({ jobId: string, players: number, maxPlayers: number, source: string, placeKind: string? }?, string?)
 	local curPlayers = #Players:GetPlayers()
 	local maxP = math.max(curPlayers + 1, Players.MaxPlayers or 40)
@@ -2872,9 +3118,9 @@ local function runAutoSellerLoop(singlePassOnly: boolean?)
 						if S.listedCount >= limitSlots then break end
 
 						local ok, info = executeListUnit(u)
-						logMsg(string.format("%s %s%s -> %s",
+						logMsg(string.format("%s %s%s%s -> %s",
 							ok and "[LISTED]" or "[SKIP]",
-							u.name, u.shiny and " ★" or "", info))
+							u.name, u.shiny and " ★" or "", u.duped and " [DUPED]" or "", info))
 						if not ok then
 							if info:find("Booth full", 1, true) or info:find("Open the Booth", 1, true) then
 								break
@@ -2904,9 +3150,9 @@ local function runAutoSellerLoop(singlePassOnly: boolean?)
 					if (not S.running and not singlePassOnly) or RUN.cancelled then break end
 					if S.listedCount >= CONFIG.MaxSlots then break end
 					local ok, info = executeListUnit(u)
-					logMsg(string.format("%s %s%s -> %s Gems (%s)",
+					logMsg(string.format("%s %s%s%s -> %s Gems (%s)",
 						ok and "[LISTED]" or "[FAIL]",
-						u.name, u.shiny and " ★" or "",
+						u.name, u.shiny and " ★" or "", u.duped and " [DUPED]" or "",
 						formatCompact(u.price), info))
 					task.wait(CONFIG.DelayBetweenLists)
 				end
@@ -2927,7 +3173,7 @@ local function runAutoSellerLoop(singlePassOnly: boolean?)
 end
 
 -- ============================================================================
--- COMPACT NOIR UI (positioned on right edge so it never covers Sell Units UI)
+-- KAIRO PLAZA PRO • OBSIDIAN GLASSMORPHIC HUD (right-edge anchored)
 -- ============================================================================
 local sg = Instance.new("ScreenGui")
 sg.Name = GUI_NAME
@@ -2935,205 +3181,366 @@ sg.ResetOnSpawn = false
 sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 sg.Parent = PlayerGui
 
+local FULL_HEIGHT = 514
+local MINI_HEIGHT = 44
+local isMinimized = false
+
 local main = Instance.new("Frame")
-main.Size = UDim2.fromOffset(420, 456)
-main.Position = UDim2.new(1, -432, 0.5, -228)
-main.BackgroundColor3 = Color3.fromRGB(14, 17, 26)
+main.Size = UDim2.fromOffset(436, FULL_HEIGHT)
+main.Position = UDim2.new(1, -448, 0.5, -math.floor(FULL_HEIGHT / 2))
+main.BackgroundColor3 = Color3.fromRGB(11, 15, 25)
 main.BorderSizePixel = 0
+main.ClipsDescendants = true
 main.Active = true
 main.Draggable = true
 main.Parent = sg
-Instance.new("UICorner", main).CornerRadius = UDim.new(0, 12)
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 14)
+
+local bgGrad = Instance.new("UIGradient", main)
+bgGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(18, 25, 42)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(9, 12, 20)),
+})
+bgGrad.Rotation = 135
+
 local mStroke = Instance.new("UIStroke", main)
 mStroke.Color = Color3.fromRGB(56, 189, 248)
 mStroke.Thickness = 1.4
-mStroke.Transparency = 0.35
+mStroke.Transparency = 0.42
 
-local title = Instance.new("TextLabel", main)
-title.Position = UDim2.fromOffset(14, 10)
-title.Size = UDim2.new(1, -90, 0, 22)
+local function attachHoverTween(btn: TextButton, baseCol: Color3, hoverCol: Color3)
+	btn.AutoButtonColor = false
+	btn.MouseEnter:Connect(function()
+		pcall(function()
+			TweenService:Create(btn, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				BackgroundColor3 = hoverCol,
+			}):Play()
+		end)
+	end)
+	btn.MouseLeave:Connect(function()
+		pcall(function()
+			TweenService:Create(btn, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				BackgroundColor3 = baseCol,
+			}):Play()
+		end)
+	end)
+end
+
+-- Header bar
+local header = Instance.new("Frame", main)
+header.Size = UDim2.new(1, 0, 0, 44)
+header.BackgroundColor3 = Color3.fromRGB(16, 23, 38)
+header.BorderSizePixel = 0
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 14)
+
+local headerBottomLine = Instance.new("Frame", header)
+headerBottomLine.Position = UDim2.new(0, 12, 1, -1)
+headerBottomLine.Size = UDim2.new(1, -24, 0, 1)
+headerBottomLine.BackgroundColor3 = Color3.fromRGB(56, 189, 248)
+headerBottomLine.BackgroundTransparency = 0.72
+headerBottomLine.BorderSizePixel = 0
+
+local statusDot = Instance.new("Frame", header)
+statusDot.Position = UDim2.fromOffset(14, 17)
+statusDot.Size = UDim2.fromOffset(10, 10)
+statusDot.BackgroundColor3 = Color3.fromRGB(56, 189, 248)
+statusDot.BorderSizePixel = 0
+Instance.new("UICorner", statusDot).CornerRadius = UDim.new(1, 0)
+
+local title = Instance.new("TextLabel", header)
+title.Position = UDim2.fromOffset(31, 8)
+title.Size = UDim2.fromOffset(175, 16)
 title.BackgroundTransparency = 1
-title.Text = "Kairo Plaza Auto-Seller  •  Sell Units UI"
-title.TextColor3 = Color3.fromRGB(240, 246, 255)
-title.Font = Enum.Font.GothamBold
+title.Text = "KAIRO PLAZA PRO"
+title.TextColor3 = Color3.fromRGB(241, 245, 249)
+title.Font = Enum.Font.GothamBlack
 title.TextSize = 13
 title.TextXAlignment = Enum.TextXAlignment.Left
 
-local closeBtn = Instance.new("TextButton", main)
-closeBtn.Position = UDim2.new(1, -34, 0, 8)
-closeBtn.Size = UDim2.fromOffset(26, 24)
-closeBtn.BackgroundColor3 = Color3.fromRGB(30, 36, 52)
+local subTitle = Instance.new("TextLabel", header)
+subTitle.Position = UDim2.fromOffset(31, 24)
+subTitle.Size = UDim2.fromOffset(220, 14)
+subTitle.BackgroundTransparency = 1
+subTitle.Text = "VaultedValuesX Live • Duped & Shiny"
+subTitle.TextColor3 = Color3.fromRGB(125, 211, 252)
+subTitle.Font = Enum.Font.GothamMedium
+subTitle.TextSize = 10
+subTitle.TextXAlignment = Enum.TextXAlignment.Left
+
+local syncVvxBtn = Instance.new("TextButton", header)
+syncVvxBtn.Position = UDim2.new(1, -126, 0, 10)
+syncVvxBtn.Size = UDim2.fromOffset(58, 24)
+syncVvxBtn.BackgroundColor3 = Color3.fromRGB(24, 35, 56)
+syncVvxBtn.Text = "↻ VVX"
+syncVvxBtn.TextColor3 = Color3.fromRGB(125, 211, 252)
+syncVvxBtn.Font = Enum.Font.GothamBold
+syncVvxBtn.TextSize = 10
+Instance.new("UICorner", syncVvxBtn).CornerRadius = UDim.new(0, 7)
+local sStroke = Instance.new("UIStroke", syncVvxBtn)
+sStroke.Color = Color3.fromRGB(56, 189, 248)
+sStroke.Thickness = 1
+sStroke.Transparency = 0.6
+attachHoverTween(syncVvxBtn, Color3.fromRGB(24, 35, 56), Color3.fromRGB(34, 51, 82))
+
+local minBtn = Instance.new("TextButton", header)
+minBtn.Position = UDim2.new(1, -62, 0, 10)
+minBtn.Size = UDim2.fromOffset(24, 24)
+minBtn.BackgroundColor3 = Color3.fromRGB(27, 34, 52)
+minBtn.Text = "—"
+minBtn.TextColor3 = Color3.fromRGB(203, 213, 225)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 12
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 7)
+attachHoverTween(minBtn, Color3.fromRGB(27, 34, 52), Color3.fromRGB(43, 54, 82))
+
+local closeBtn = Instance.new("TextButton", header)
+closeBtn.Position = UDim2.new(1, -34, 0, 10)
+closeBtn.Size = UDim2.fromOffset(24, 24)
+closeBtn.BackgroundColor3 = Color3.fromRGB(48, 22, 32)
 closeBtn.Text = "✕"
 closeBtn.TextColor3 = Color3.fromRGB(248, 113, 113)
 closeBtn.Font = Enum.Font.GothamBold
 closeBtn.TextSize = 12
-Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 7)
+attachHoverTween(closeBtn, Color3.fromRGB(48, 22, 32), Color3.fromRGB(92, 30, 44))
 closeBtn.MouseButton1Click:Connect(function()
 	RUN.cancelled = true
 	S.running = false
 	sg:Destroy()
 end)
 
-local statsLabel = Instance.new("TextLabel", main)
-statsLabel.Position = UDim2.fromOffset(14, 40)
-statsLabel.Size = UDim2.new(1, -28, 0, 48)
-statsLabel.BackgroundColor3 = Color3.fromRGB(20, 25, 38)
-statsLabel.TextColor3 = Color3.fromRGB(165, 243, 252)
-statsLabel.Font = Enum.Font.GothamSemibold
-statsLabel.TextSize = 11
-statsLabel.TextWrapped = true
-statsLabel.Text = "Connecting to MultiboxFramework..."
-Instance.new("UICorner", statsLabel).CornerRadius = UDim.new(0, 8)
+local body = Instance.new("Frame", main)
+body.Position = UDim2.fromOffset(0, 48)
+body.Size = UDim2.new(1, 0, 1, -48)
+body.BackgroundTransparency = 1
 
--- Controls Row 1: Price undercut preset, Trash->Coins, Booth Auto-Trigger
-local row1 = Instance.new("Frame", main)
-row1.Position = UDim2.fromOffset(14, 96)
-row1.Size = UDim2.new(1, -28, 0, 30)
-row1.BackgroundTransparency = 1
+minBtn.MouseButton1Click:Connect(function()
+	isMinimized = not isMinimized
+	minBtn.Text = isMinimized and "+" or "—"
+	body.Visible = not isMinimized
+	pcall(function()
+		TweenService:Create(main, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Size = UDim2.fromOffset(436, isMinimized and MINI_HEIGHT or FULL_HEIGHT),
+		}):Play()
+	end)
+end)
 
-local multBtn = Instance.new("TextButton", row1)
-multBtn.Size = UDim2.new(0.32, 0, 1, 0)
-multBtn.BackgroundColor3 = Color3.fromRGB(26, 33, 50)
-multBtn.TextColor3 = Color3.fromRGB(253, 224, 71)
-multBtn.Font = Enum.Font.GothamBold
-multBtn.TextSize = 10
-multBtn.Text = "Lowest -8%"
-Instance.new("UICorner", multBtn).CornerRadius = UDim.new(0, 8)
+-- KPI Cards Row (Gems | Coins | Booth)
+local kpiRow = Instance.new("Frame", body)
+kpiRow.Position = UDim2.fromOffset(12, 4)
+kpiRow.Size = UDim2.new(1, -24, 0, 54)
+kpiRow.BackgroundTransparency = 1
 
-local trashBtn = Instance.new("TextButton", row1)
-trashBtn.Position = UDim2.new(0.34, 0, 0, 0)
-trashBtn.Size = UDim2.new(0.32, 0, 1, 0)
-trashBtn.BackgroundColor3 = Color3.fromRGB(26, 33, 50)
-trashBtn.TextColor3 = Color3.fromRGB(251, 191, 36)
-trashBtn.Font = Enum.Font.GothamBold
-trashBtn.TextSize = 10
-trashBtn.Text = "<1K->Coins: ON"
-Instance.new("UICorner", trashBtn).CornerRadius = UDim.new(0, 8)
+local function makeKpiCard(xScale: number, wScale: number, accent: Color3, labelText: string)
+	local card = Instance.new("Frame", kpiRow)
+	card.Position = UDim2.new(xScale, 0, 0, 0)
+	card.Size = UDim2.new(wScale, 0, 1, 0)
+	card.BackgroundColor3 = Color3.fromRGB(17, 24, 39)
+	card.BorderSizePixel = 0
+	Instance.new("UICorner", card).CornerRadius = UDim.new(0, 10)
+	local st = Instance.new("UIStroke", card)
+	st.Color = accent
+	st.Thickness = 1
+	st.Transparency = 0.68
 
-local boothAutoBtn = Instance.new("TextButton", row1)
-boothAutoBtn.Position = UDim2.new(0.68, 0, 0, 0)
-boothAutoBtn.Size = UDim2.new(0.32, 0, 1, 0)
-boothAutoBtn.BackgroundColor3 = Color3.fromRGB(26, 33, 50)
-boothAutoBtn.TextColor3 = Color3.fromRGB(147, 197, 253)
-boothAutoBtn.Font = Enum.Font.GothamBold
-boothAutoBtn.TextSize = 10
-boothAutoBtn.Text = "At Booth: AUTO"
-Instance.new("UICorner", boothAutoBtn).CornerRadius = UDim.new(0, 8)
+	local lbl = Instance.new("TextLabel", card)
+	lbl.Position = UDim2.fromOffset(10, 5)
+	lbl.Size = UDim2.new(1, -16, 0, 13)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = labelText
+	lbl.TextColor3 = Color3.fromRGB(148, 163, 184)
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 9
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
 
-local row2 = Instance.new("Frame", main)
-row2.Position = UDim2.fromOffset(14, 132)
-row2.Size = UDim2.new(1, -28, 0, 34)
-row2.BackgroundTransparency = 1
+	local val = Instance.new("TextLabel", card)
+	val.Position = UDim2.fromOffset(10, 19)
+	val.Size = UDim2.new(1, -16, 0, 17)
+	val.BackgroundTransparency = 1
+	val.Text = "—"
+	val.TextColor3 = accent
+	val.Font = Enum.Font.GothamBlack
+	val.TextSize = 14
+	val.TextXAlignment = Enum.TextXAlignment.Left
 
-local startBtn = Instance.new("TextButton", row2)
-startBtn.Size = UDim2.new(0.46, 0, 1, 0)
+	local sub = Instance.new("TextLabel", card)
+	sub.Position = UDim2.fromOffset(10, 36)
+	sub.Size = UDim2.new(1, -16, 0, 13)
+	sub.BackgroundTransparency = 1
+	sub.Text = "+0 session"
+	sub.TextColor3 = Color3.fromRGB(148, 163, 184)
+	sub.Font = Enum.Font.GothamMedium
+	sub.TextSize = 9
+	sub.TextXAlignment = Enum.TextXAlignment.Left
+	return val, sub
+end
+
+local gemsValLbl, gemsSubLbl = makeKpiCard(0.00, 0.32, Color3.fromRGB(56, 189, 248), "GEMS")
+local coinsValLbl, coinsSubLbl = makeKpiCard(0.34, 0.32, Color3.fromRGB(251, 191, 36), "COINS")
+local boothValLbl, boothSubLbl = makeKpiCard(0.68, 0.32, Color3.fromRGB(74, 222, 128), "BOOTH SLOTS")
+
+-- Audit & VVX status pill bar
+local infoPill = Instance.new("Frame", body)
+infoPill.Position = UDim2.fromOffset(12, 64)
+infoPill.Size = UDim2.new(1, -24, 0, 24)
+infoPill.BackgroundColor3 = Color3.fromRGB(15, 22, 36)
+infoPill.BorderSizePixel = 0
+Instance.new("UICorner", infoPill).CornerRadius = UDim.new(0, 7)
+local infoStroke = Instance.new("UIStroke", infoPill)
+infoStroke.Color = Color3.fromRGB(51, 65, 85)
+infoStroke.Thickness = 1
+infoStroke.Transparency = 0.4
+
+local infoPillLbl = Instance.new("TextLabel", infoPill)
+infoPillLbl.Position = UDim2.fromOffset(10, 0)
+infoPillLbl.Size = UDim2.new(1, -20, 1, 0)
+infoPillLbl.BackgroundTransparency = 1
+infoPillLbl.Text = "Connecting to MultiboxFramework & VaultedValuesX..."
+infoPillLbl.TextColor3 = Color3.fromRGB(186, 230, 253)
+infoPillLbl.Font = Enum.Font.GothamSemibold
+infoPillLbl.TextSize = 10
+infoPillLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+-- Primary Start / Stop CTA button
+local startBtn = Instance.new("TextButton", body)
+startBtn.Position = UDim2.fromOffset(12, 95)
+startBtn.Size = UDim2.new(1, -24, 0, 34)
 startBtn.BackgroundColor3 = Color3.fromRGB(34, 197, 94)
-startBtn.TextColor3 = Color3.fromRGB(10, 14, 18)
-startBtn.Font = Enum.Font.GothamBold
-startBtn.TextSize = 11
-startBtn.Text = "▶ Run Now"
-Instance.new("UICorner", startBtn).CornerRadius = UDim.new(0, 8)
+startBtn.TextColor3 = Color3.fromRGB(8, 12, 16)
+startBtn.Font = Enum.Font.GothamBlack
+startBtn.TextSize = 12
+startBtn.Text = "▶  START AUTO-SELLER"
+Instance.new("UICorner", startBtn).CornerRadius = UDim.new(0, 9)
+local startStroke = Instance.new("UIStroke", startBtn)
+startStroke.Color = Color3.fromRGB(134, 239, 172)
+startStroke.Thickness = 1
+startStroke.Transparency = 0.55
 
-local modeBtn = Instance.new("TextButton", row2)
-modeBtn.Position = UDim2.new(0.48, 0, 0, 0)
-modeBtn.Size = UDim2.new(0.24, 0, 1, 0)
-modeBtn.BackgroundColor3 = Color3.fromRGB(26, 33, 50)
-modeBtn.TextColor3 = Color3.fromRGB(147, 197, 253)
-modeBtn.Font = Enum.Font.GothamBold
-modeBtn.TextSize = 10
-modeBtn.Text = "Booth UI"
-Instance.new("UICorner", modeBtn).CornerRadius = UDim.new(0, 8)
+local function makeTileBtn(parent: Instance, xS: number, wS: number, bg: Color3, fg: Color3, txt: string): TextButton
+	local b = Instance.new("TextButton", parent)
+	b.Position = UDim2.new(xS, 0, 0, 0)
+	b.Size = UDim2.new(wS, 0, 1, 0)
+	b.BackgroundColor3 = bg
+	b.TextColor3 = fg
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 10
+	b.Text = txt
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+	local st = Instance.new("UIStroke", b)
+	st.Color = Color3.fromRGB(51, 65, 85)
+	st.Thickness = 1
+	st.Transparency = 0.45
+	local hoverBg = Color3.new(math.min(1, bg.R + 0.06), math.min(1, bg.G + 0.07), math.min(1, bg.B + 0.09))
+	attachHoverTween(b, bg, hoverBg)
+	return b
+end
 
-local priceModeBtn = Instance.new("TextButton", row2)
-priceModeBtn.Position = UDim2.new(0.74, 0, 0, 0)
-priceModeBtn.Size = UDim2.new(0.26, 0, 1, 0)
-priceModeBtn.BackgroundColor3 = Color3.fromRGB(56, 189, 248)
-priceModeBtn.TextColor3 = Color3.fromRGB(10, 14, 18)
-priceModeBtn.Font = Enum.Font.GothamBold
-priceModeBtn.TextSize = 10
-priceModeBtn.Text = "Beat Low"
-Instance.new("UICorner", priceModeBtn).CornerRadius = UDim.new(0, 8)
+local row1 = Instance.new("Frame", body)
+row1.Position = UDim2.fromOffset(12, 136)
+row1.Size = UDim2.new(1, -24, 0, 29)
+row1.BackgroundTransparency = 1
+local priceModeBtn = makeTileBtn(row1, 0.00, 0.32, Color3.fromRGB(22, 34, 56), Color3.fromRGB(56, 189, 248), "Mode: Beat Low")
+local multBtn = makeTileBtn(row1, 0.34, 0.32, Color3.fromRGB(22, 34, 56), Color3.fromRGB(253, 224, 71), "Lowest -8%")
+local modeBtn = makeTileBtn(row1, 0.68, 0.32, Color3.fromRGB(22, 34, 56), Color3.fromRGB(147, 197, 253), "Booth UI")
 
-local row3 = Instance.new("Frame", main)
-row3.Position = UDim2.fromOffset(14, 172)
-row3.Size = UDim2.new(1, -28, 0, 30)
+local row2 = Instance.new("Frame", body)
+row2.Position = UDim2.fromOffset(12, 171)
+row2.Size = UDim2.new(1, -24, 0, 29)
+row2.BackgroundTransparency = 1
+local trashBtn = makeTileBtn(row2, 0.00, 0.32, Color3.fromRGB(22, 34, 56), Color3.fromRGB(251, 191, 36), "<1K->Coins: ON")
+local boothAutoBtn = makeTileBtn(row2, 0.34, 0.32, Color3.fromRGB(22, 34, 56), Color3.fromRGB(147, 197, 253), "At Booth: AUTO")
+local staleDropBtn = makeTileBtn(row2, 0.68, 0.32, Color3.fromRGB(22, 34, 56), Color3.fromRGB(251, 146, 60), "Drop: 90s -6%")
+
+local row3 = Instance.new("Frame", body)
+row3.Position = UDim2.fromOffset(12, 206)
+row3.Size = UDim2.new(1, -24, 0, 29)
 row3.BackgroundTransparency = 1
+local autoHopBtn = makeTileBtn(row3, 0.00, 0.49, Color3.fromRGB(22, 34, 56), Color3.fromRGB(110, 231, 183), "AutoHop Big Srv: ON")
+local hopNowBtn = makeTileBtn(row3, 0.51, 0.49, Color3.fromRGB(109, 40, 217), Color3.fromRGB(245, 243, 255), "⚡ Hop Bigger Server")
 
-local autoHopBtn = Instance.new("TextButton", row3)
-autoHopBtn.Size = UDim2.new(0.32, 0, 1, 0)
-autoHopBtn.BackgroundColor3 = Color3.fromRGB(26, 33, 50)
-autoHopBtn.TextColor3 = Color3.fromRGB(167, 243, 208)
-autoHopBtn.Font = Enum.Font.GothamBold
-autoHopBtn.TextSize = 10
-autoHopBtn.Text = "AutoHop: ON"
-Instance.new("UICorner", autoHopBtn).CornerRadius = UDim.new(0, 8)
+-- Color-coded scrollable Terminal Log Box
+local logFrame = Instance.new("Frame", body)
+logFrame.Position = UDim2.fromOffset(12, 242)
+logFrame.Size = UDim2.new(1, -24, 1, -254)
+logFrame.BackgroundColor3 = Color3.fromRGB(7, 10, 17)
+logFrame.BorderSizePixel = 0
+Instance.new("UICorner", logFrame).CornerRadius = UDim.new(0, 10)
+local lfStroke = Instance.new("UIStroke", logFrame)
+lfStroke.Color = Color3.fromRGB(30, 41, 59)
+lfStroke.Thickness = 1
 
-local staleDropBtn = Instance.new("TextButton", row3)
-staleDropBtn.Position = UDim2.new(0.34, 0, 0, 0)
-staleDropBtn.Size = UDim2.new(0.32, 0, 1, 0)
-staleDropBtn.BackgroundColor3 = Color3.fromRGB(26, 33, 50)
-staleDropBtn.TextColor3 = Color3.fromRGB(251, 146, 60)
-staleDropBtn.Font = Enum.Font.GothamBold
-staleDropBtn.TextSize = 10
-staleDropBtn.Text = "Drop: 90s -6%"
-Instance.new("UICorner", staleDropBtn).CornerRadius = UDim.new(0, 8)
+local logScroll = Instance.new("ScrollingFrame", logFrame)
+logScroll.Position = UDim2.fromOffset(6, 6)
+logScroll.Size = UDim2.new(1, -12, 1, -12)
+logScroll.BackgroundTransparency = 1
+logScroll.BorderSizePixel = 0
+logScroll.ScrollBarThickness = 4
+logScroll.ScrollBarImageColor3 = Color3.fromRGB(56, 189, 248)
+logScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+logScroll.CanvasSize = UDim2.fromOffset(0, 0)
 
-local hopNowBtn = Instance.new("TextButton", row3)
-hopNowBtn.Position = UDim2.new(0.68, 0, 0, 0)
-hopNowBtn.Size = UDim2.new(0.32, 0, 1, 0)
-hopNowBtn.BackgroundColor3 = Color3.fromRGB(168, 85, 247)
-hopNowBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-hopNowBtn.Font = Enum.Font.GothamBold
-hopNowBtn.TextSize = 10
-hopNowBtn.Text = "Hop Big Srv"
-Instance.new("UICorner", hopNowBtn).CornerRadius = UDim.new(0, 8)
+local logLayout = Instance.new("UIListLayout", logScroll)
+logLayout.SortOrder = Enum.SortOrder.LayoutOrder
+logLayout.Padding = UDim.new(0, 2)
 
-local logBox = Instance.new("TextLabel", main)
-logBox.Position = UDim2.fromOffset(14, 210)
-logBox.Size = UDim2.new(1, -28, 1, -224)
-logBox.BackgroundColor3 = Color3.fromRGB(10, 12, 18)
-logBox.TextColor3 = Color3.fromRGB(203, 213, 225)
-logBox.Font = Enum.Font.Code
-logBox.TextSize = 10
-logBox.TextXAlignment = Enum.TextXAlignment.Left
-logBox.TextYAlignment = Enum.TextYAlignment.Top
-logBox.TextWrapped = true
-logBox.Text = "Logs will appear here..."
-Instance.new("UICorner", logBox).CornerRadius = UDim.new(0, 8)
-local pad = Instance.new("UIPadding", logBox)
-pad.PaddingLeft, pad.PaddingRight, pad.PaddingTop = UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8)
+local logPool: { TextLabel } = {}
+for i = 1, 24 do
+	local line = Instance.new("TextLabel", logScroll)
+	line.LayoutOrder = i
+	line.Size = UDim2.new(1, -6, 0, 14)
+	line.AutomaticSize = Enum.AutomaticSize.Y
+	line.BackgroundTransparency = 1
+	line.Font = Enum.Font.Code
+	line.TextSize = 10
+	line.TextWrapped = true
+	line.TextXAlignment = Enum.TextXAlignment.Left
+	line.TextYAlignment = Enum.TextYAlignment.Top
+	line.Visible = false
+	table.insert(logPool, line)
+end
+
+local function colorForLogLine(txt: string): Color3
+	if txt:find("[LISTED]", 1, true) then return Color3.fromRGB(74, 222, 128) end
+	if txt:find("[VVX]", 1, true) then return Color3.fromRGB(56, 189, 248) end
+	if txt:find("[DROP", 1, true) or txt:find("[CD]", 1, true) then return Color3.fromRGB(251, 146, 60) end
+	if txt:find("[COINS]", 1, true) then return Color3.fromRGB(250, 204, 21) end
+	if txt:find("[HOP]", 1, true) then return Color3.fromRGB(192, 132, 252) end
+	if txt:find("[SKIP]", 1, true) or txt:find("[FAIL]", 1, true) then return Color3.fromRGB(248, 113, 113) end
+	if txt:find("[DONE]", 1, true) then return Color3.fromRGB(52, 211, 153) end
+	return Color3.fromRGB(203, 213, 225)
+end
 
 local MULTS = { 0.85, 0.90, 0.92, 0.95, 0.98 }
-local multIdx = 3
+local multIdx = 2
 multBtn.MouseButton1Click:Connect(function()
 	multIdx = (multIdx % #MULTS) + 1
 	CONFIG.PriceMultiplier = MULTS[multIdx]
 	saveLearnedSpec()
-	if updateUI then updateUI() end
+	if updateUI then updateUI(true) end
 end)
 
 trashBtn.MouseButton1Click:Connect(function()
 	CONFIG.SellTrashForCoins = not CONFIG.SellTrashForCoins
 	saveLearnedSpec()
-	if updateUI then updateUI() end
+	if updateUI then updateUI(true) end
 end)
 
 boothAutoBtn.MouseButton1Click:Connect(function()
 	CONFIG.AutoTriggerAtBooth = not CONFIG.AutoTriggerAtBooth
 	saveLearnedSpec()
-	if updateUI then updateUI() end
+	if updateUI then updateUI(true) end
 end)
 
 modeBtn.MouseButton1Click:Connect(function()
 	CONFIG.Mode = (CONFIG.Mode == "booth") and "auction" or "booth"
 	saveLearnedSpec()
-	if updateUI then updateUI() end
+	if updateUI then updateUI(true) end
 end)
 
 priceModeBtn.MouseButton1Click:Connect(function()
 	CONFIG.PriceMode = (CONFIG.PriceMode == "beat_lowest") and "market" or "beat_lowest"
 	saveLearnedSpec()
-	if updateUI then updateUI() end
+	if updateUI then updateUI(true) end
 end)
 
 local STALE_PRESETS = {
@@ -3151,17 +3558,29 @@ staleDropBtn.MouseButton1Click:Connect(function()
 	CONFIG.StaleRepriceSec = p.sec
 	CONFIG.StaleDropPct = p.pct
 	saveLearnedSpec()
-	if updateUI then updateUI() end
+	if updateUI then updateUI(true) end
 end)
 
 autoHopBtn.MouseButton1Click:Connect(function()
 	CONFIG.AutoHopEnabled = not CONFIG.AutoHopEnabled
 	saveLearnedSpec()
-	if updateUI then updateUI() end
+	if updateUI then updateUI(true) end
 end)
 
 hopNowBtn.MouseButton1Click:Connect(function()
 	task.spawn(hopToLargerServer, true)
+end)
+
+syncVvxBtn.MouseButton1Click:Connect(function()
+	if S.vvxLoading then return end
+	syncVvxBtn.Text = "..."
+	task.spawn(function()
+		local ok = fetchVaultedLivePrices(false)
+		if ok and S.ready then
+			auditInventory()
+		end
+		if updateUI then pcall(updateUI, true) end
+	end)
 end)
 
 startBtn.MouseButton1Click:Connect(function()
@@ -3171,7 +3590,7 @@ startBtn.MouseButton1Click:Connect(function()
 	end
 	S.running = not S.running
 	S.manualRun = S.running
-	if updateUI then updateUI() end
+	if updateUI then updateUI(true) end
 	if S.running then
 		task.spawn(runAutoSellerLoop, false)
 	end
@@ -3182,42 +3601,68 @@ updateUI = function(skipStatsRefresh: boolean?)
 		S.lastStatsRefreshAt = os.clock()
 		refreshCurrencyStats()
 	end
-	local slotUsed = S.listedCount
-	local slotMax = S.listedMaxSlots
-	local tCnt, sCnt = S.lastTrashCount, S.lastSellCount
 	local curP = #Players:GetPlayers()
 	local maxP = math.max(curP, Players.MaxPlayers or 40)
-	statsLabel.Text = string.format(
-		"Gems: %s (+%s) | Coins: %s (+%s) | Slots: %d/%d\nTrash(<1K): %d | Quick(>=1K): %d | Plr: %d/%d | %s",
-		formatCompact(S.currentGems), formatCompact(S.sessionEarned),
-		formatCompact(S.currentCoins), formatCompact(S.coinsEarned),
-		slotUsed, slotMax,
-		tCnt, sCnt,
-		curP, maxP,
-		S.atBooth and "SELL UI" or "Idle"
-	)
-	local pctOff = math.max(1, math.floor((1 - CONFIG.PriceMultiplier) * 100))
+
+	gemsValLbl.Text = formatCompact(S.currentGems)
+	gemsSubLbl.Text = "+" .. formatCompact(S.sessionEarned) .. " session"
+	coinsValLbl.Text = formatCompact(S.currentCoins)
+	coinsSubLbl.Text = "+" .. formatCompact(S.coinsEarned) .. " session"
+	boothValLbl.Text = string.format("%d / %d", S.listedCount, S.listedMaxSlots)
+	boothSubLbl.Text = string.format("Plr %d/%d • %s", curP, maxP, S.atBooth and "SELL UI" or "IDLE")
+
+	local vvxTag = S.vvxCount > 0
+		and string.format("VVX %s: %d (%d dupes)", S.vvxSource, S.vvxCount, S.vvxDupedCount)
+		or "VVX: built-in 510"
+	infoPillLbl.Text = string.format("%s  |  Trash: %d  |  Queue: %d", vvxTag, S.lastTrashCount, S.lastSellCount)
+	syncVvxBtn.Text = S.vvxLoading and "..." or "↻ VVX"
+
+	statusDot.BackgroundColor3 = S.running and Color3.fromRGB(34, 197, 94)
+		or (S.atBooth and Color3.fromRGB(56, 189, 248) or Color3.fromRGB(148, 163, 184))
+
+	local pctOff = math.max(1, math.floor((1 - CONFIG.PriceMultiplier) * 100 + 0.5))
 	multBtn.Text = CONFIG.PriceMode == "beat_lowest"
 		and string.format("Lowest -%d%%", pctOff)
-		or string.format("Market %d%%", math.floor(CONFIG.PriceMultiplier * 100))
+		or string.format("Vaulted %d%%", math.floor(CONFIG.PriceMultiplier * 100 + 0.5))
 	trashBtn.Text = CONFIG.SellTrashForCoins and "<1K->Coins: ON" or "<1K->Coins: OFF"
 	boothAutoBtn.Text = CONFIG.AutoTriggerAtBooth and "At Booth: AUTO" or "At Booth: MAN"
 	modeBtn.Text = CONFIG.Mode == "booth" and "Booth UI" or "Auction"
-	priceModeBtn.Text = CONFIG.PriceMode == "beat_lowest" and "Beat Low" or "Vaulted"
-	autoHopBtn.Text = CONFIG.AutoHopEnabled and "AutoHop: ON" or "AutoHop: OFF"
+	priceModeBtn.Text = CONFIG.PriceMode == "beat_lowest" and "Price: Beat Low" or "Price: Vaulted"
+	autoHopBtn.Text = CONFIG.AutoHopEnabled and "AutoHop Big Srv: ON" or "AutoHop Big Srv: OFF"
 	staleDropBtn.Text = CONFIG.AutoUndercutStale
 		and string.format("Drop: %ds -%d%%", math.floor(CONFIG.StaleRepriceSec), math.floor(CONFIG.StaleDropPct * 100 + 0.5))
 		or "Drop: OFF"
-	hopNowBtn.Text = S.hopping and "Hopping..." or "Hop Big Srv"
-	startBtn.Text = S.running and "■ Stop" or "▶ Run Now"
+	hopNowBtn.Text = S.hopping and "Hopping..." or "⚡ Hop Bigger Server"
+	startBtn.Text = S.running and "■  STOP AUTO-SELLER" or "▶  START AUTO-SELLER"
 	startBtn.BackgroundColor3 = S.running and Color3.fromRGB(239, 68, 68) or Color3.fromRGB(34, 197, 94)
-	local preview = {}
-	for i = 1, math.min(12, #S.logs) do table.insert(preview, S.logs[i]) end
-	logBox.Text = #preview > 0 and table.concat(preview, "\n") or "Ready."
+	startBtn.TextColor3 = S.running and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(8, 12, 16)
+	startStroke.Color = S.running and Color3.fromRGB(252, 165, 165) or Color3.fromRGB(134, 239, 172)
+
+	for i = 1, #logPool do
+		local lineLbl = logPool[i]
+		local txt = S.logs[i]
+		if txt then
+			lineLbl.Text = txt
+			lineLbl.TextColor3 = colorForLogLine(txt)
+			lineLbl.Visible = true
+		else
+			lineLbl.Visible = false
+		end
+	end
 end
 
 task.spawn(function()
 	loadSavedConfig()
+	if loadVvxCacheFromDisk() then
+		logMsg(string.format("[VVX] Loaded cached prices (%d units, %d dupes)", S.vvxCount, S.vvxDupedCount))
+	end
+	task.spawn(function()
+		local okVvx = fetchVaultedLivePrices(false)
+		if okVvx and S.ready and not S.busyListing then
+			auditInventory()
+			if updateUI then pcall(updateUI, true) end
+		end
+	end)
 	if connectFramework() then
 		refreshCurrencyStats()
 		auditInventory()
