@@ -47,6 +47,7 @@ local CONFIG = {
 	PostListCooldown = 2.4,      -- авто-пауза КД после успешного выставления (сек, автоподстройка при КД)
 	PostUnlistCooldown = 1.9,    -- авто-пауза КД после снятия лота с продажи (сек)
 	LoopInterval = 4.0,          -- пауза цикла проверки новых юнитов / продаж
+	AntiAfkEnabled = true,       -- защита от 20-минутного кика за бездействие (Anti-AFK)
 	SortMode = "rich_first",     -- "rich_first" | "cheap_first"
 	SkipEquipped = true,         -- не трогать юнитов из активного хотбара
 	Mode = "booth",              -- "booth" (UI Sell Units) | "auction" (Auction_List)
@@ -689,14 +690,17 @@ local S = {
 	priceOverrideByUid = {} :: { [any]: { price: number, expiresAt: number } },
 	repricingBusy = false,
 	lastFullGuiScanAt = 0,
-	logs = {} :: { string },
+	antiAfkCount = 0,
+	lastAntiAfkAt = 0,
+	lastStatus = "Ready",
 }
 
 local updateUI: ((skipStatsRefresh: boolean?) -> ())? = nil
 local function logMsg(msg: string)
-	local ts = os.date("%H:%M:%S")
-	table.insert(S.logs, 1, string.format("[%s] %s", tostring(ts), msg))
-	while #S.logs > 40 do table.remove(S.logs) end
+	local clean = tostring(msg or ""):gsub("^%[[^%]]+%]%s*", "")
+	if clean ~= "" then
+		S.lastStatus = clean
+	end
 	if updateUI then pcall(updateUI, true) end
 end
 
@@ -713,6 +717,7 @@ local function saveLearnedSpec()
 			sellTrash = CONFIG.SellTrashForCoins,
 			autoAtBooth = CONFIG.AutoTriggerAtBooth,
 			autoHop = CONFIG.AutoHopEnabled,
+			antiAfk = CONFIG.AntiAfkEnabled,
 		})
 		writefile(CONFIG.SaveFile, data)
 	end)
@@ -734,6 +739,7 @@ local function loadSavedConfig()
 			if type(dec.sellTrash) == "boolean" then CONFIG.SellTrashForCoins = dec.sellTrash end
 			if type(dec.autoAtBooth) == "boolean" then CONFIG.AutoTriggerAtBooth = dec.autoAtBooth end
 			if type(dec.autoHop) == "boolean" then CONFIG.AutoHopEnabled = dec.autoHop end
+			if type(dec.antiAfk) == "boolean" then CONFIG.AntiAfkEnabled = dec.antiAfk end
 		end
 	end)
 end
@@ -3902,7 +3908,7 @@ runAutoSellerLoop = function(singlePassOnly: boolean?)
 end
 
 -- ============================================================================
--- KAIRO PLAZA • GRAPHITE PRO HUD (clean dark minimal panel, right-edge)
+-- KAIRO PLAZA • MODULAR ANIMATED HUD (log-free, smooth tweens, Anti-AFK)
 -- ============================================================================
 local sg = Instance.new("ScreenGui")
 sg.Name = GUI_NAME
@@ -3910,60 +3916,101 @@ sg.ResetOnSpawn = false
 sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 sg.Parent = PlayerGui
 
-local FULL_W = 392
-local FULL_H = 454
-local MINI_H = 40
+local FULL_W = 444
+local FULL_H = 414
+local MINI_H = 44
 local isMinimized = false
 
-local C_BG = Color3.fromRGB(13, 17, 23)
-local C_CARD = Color3.fromRGB(22, 27, 34)
-local C_CARD_HOV = Color3.fromRGB(33, 39, 49)
-local C_TERM = Color3.fromRGB(9, 13, 19)
-local C_BORDER = Color3.fromRGB(48, 54, 61)
+local C_BG = Color3.fromRGB(11, 15, 21)
+local C_BLOCK = Color3.fromRGB(17, 22, 31)
+local C_CARD = Color3.fromRGB(24, 31, 42)
+local C_BORDER = Color3.fromRGB(46, 54, 68)
 local C_TEXT = Color3.fromRGB(240, 246, 252)
 local C_MUTED = Color3.fromRGB(139, 148, 158)
 local C_CYAN = Color3.fromRGB(56, 189, 248)
-local C_GREEN = Color3.fromRGB(35, 134, 54)
+local C_GREEN = Color3.fromRGB(34, 150, 74)
 local C_RED = Color3.fromRGB(218, 54, 51)
+local C_AMBER = Color3.fromRGB(251, 191, 36)
 
 local main = Instance.new("Frame")
 main.Size = UDim2.fromOffset(FULL_W, FULL_H)
-main.Position = UDim2.new(1, -(FULL_W + 14), 0.5, -math.floor(FULL_H / 2))
+main.Position = UDim2.new(1, -(FULL_W + 18), 0.5, -math.floor(FULL_H / 2))
 main.BackgroundColor3 = C_BG
-main.BackgroundTransparency = 0.04
+main.BackgroundTransparency = 0.03
 main.BorderSizePixel = 0
 main.ClipsDescendants = true
 main.Active = true
-main.Draggable = true
 main.Parent = sg
-Instance.new("UICorner", main).CornerRadius = UDim.new(0, 12)
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 14)
+
+local mainScale = Instance.new("UIScale", main)
+mainScale.Scale = 0.90
 
 local mStroke = Instance.new("UIStroke", main)
 mStroke.Color = C_BORDER
 mStroke.Thickness = 1.2
 
+local tweenCache: { [Instance]: { [string]: any } } = {}
+local function smoothSet(inst: Instance, props: { [string]: any }, dur: number?, style: Enum.EasingStyle?)
+	local cache = tweenCache[inst]
+	if not cache then
+		cache = {}
+		tweenCache[inst] = cache
+	end
+	local changedProps = {}
+	local hasDiff = false
+	for k, v in pairs(props) do
+		if cache[k] ~= v then
+			cache[k] = v
+			changedProps[k] = v
+			hasDiff = true
+		end
+	end
+	if not hasDiff then return end
+	pcall(function()
+		TweenService:Create(
+			inst,
+			TweenInfo.new(dur or 0.18, style or Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+			changedProps
+		):Play()
+	end)
+end
+
 local function attachHoverTween(btn: TextButton, getBaseCol: () -> Color3)
 	btn.AutoButtonColor = false
+	local sc = Instance.new("UIScale", btn)
+	sc.Scale = 1
 	btn.MouseEnter:Connect(function()
 		local b = getBaseCol()
-		local h = Color3.new(math.min(1, b.R + 0.05), math.min(1, b.G + 0.05), math.min(1, b.B + 0.06))
+		local h = Color3.new(math.min(1, b.R + 0.055), math.min(1, b.G + 0.055), math.min(1, b.B + 0.07))
 		pcall(function()
-			TweenService:Create(btn, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundColor3 = h }):Play()
+			TweenService:Create(btn, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundColor3 = h }):Play()
 		end)
 	end)
 	btn.MouseLeave:Connect(function()
 		pcall(function()
-			TweenService:Create(btn, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundColor3 = getBaseCol() }):Play()
+			TweenService:Create(btn, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundColor3 = getBaseCol() }):Play()
+			TweenService:Create(sc, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+		end)
+	end)
+	btn.MouseButton1Down:Connect(function()
+		pcall(function()
+			TweenService:Create(sc, TweenInfo.new(0.07, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 0.965 }):Play()
+		end)
+	end)
+	btn.MouseButton1Up:Connect(function()
+		pcall(function()
+			TweenService:Create(sc, TweenInfo.new(0.12, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
 		end)
 	end)
 end
 
--- Header Bar (40px)
+-- Header Bar (44px) with smooth UIS drag
 local header = Instance.new("Frame", main)
-header.Size = UDim2.new(1, 0, 0, 40)
-header.BackgroundColor3 = C_CARD
+header.Size = UDim2.new(1, 0, 0, 44)
+header.BackgroundColor3 = C_BLOCK
 header.BorderSizePixel = 0
-Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 14)
 
 local headerDivider = Instance.new("Frame", header)
 headerDivider.Position = UDim2.new(0, 0, 1, -1)
@@ -3971,76 +4018,117 @@ headerDivider.Size = UDim2.new(1, 0, 0, 1)
 headerDivider.BackgroundColor3 = C_BORDER
 headerDivider.BorderSizePixel = 0
 
+do
+	local dragging = false
+	local dragInput: InputObject? = nil
+	local dragStartPos = Vector2.new()
+	local frameStartPos = main.Position
+	header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragInput = input
+			dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
+			frameStartPos = main.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = Vector2.new(input.Position.X - dragStartPos.X, input.Position.Y - dragStartPos.Y)
+			local targetPos = UDim2.new(
+				frameStartPos.X.Scale, frameStartPos.X.Offset + delta.X,
+				frameStartPos.Y.Scale, frameStartPos.Y.Offset + delta.Y
+			)
+			pcall(function()
+				TweenService:Create(main, TweenInfo.new(0.06, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Position = targetPos }):Play()
+			end)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+end
+
 local statusDot = Instance.new("Frame", header)
-statusDot.Position = UDim2.fromOffset(12, 16)
-statusDot.Size = UDim2.fromOffset(8, 8)
+statusDot.Position = UDim2.fromOffset(14, 17)
+statusDot.Size = UDim2.fromOffset(9, 9)
 statusDot.BackgroundColor3 = C_MUTED
 statusDot.BorderSizePixel = 0
 Instance.new("UICorner", statusDot).CornerRadius = UDim.new(1, 0)
 
 local title = Instance.new("TextLabel", header)
-title.Position = UDim2.fromOffset(26, 0)
-title.Size = UDim2.fromOffset(110, 40)
+title.Position = UDim2.fromOffset(30, 0)
+title.Size = UDim2.fromOffset(102, 44)
 title.BackgroundTransparency = 1
 title.Text = "Kairo Plaza"
 title.TextColor3 = C_TEXT
 title.Font = Enum.Font.GothamBold
-title.TextSize = 13
+title.TextSize = 14
 title.TextXAlignment = Enum.TextXAlignment.Left
 
 local modeBtn = Instance.new("TextButton", header)
-modeBtn.Position = UDim2.fromOffset(116, 9)
-modeBtn.Size = UDim2.fromOffset(66, 22)
-modeBtn.BackgroundColor3 = C_BG
+modeBtn.Position = UDim2.fromOffset(134, 10)
+modeBtn.Size = UDim2.fromOffset(72, 24)
+modeBtn.BackgroundColor3 = C_CARD
 modeBtn.Text = "Booth UI"
 modeBtn.TextColor3 = C_CYAN
 modeBtn.Font = Enum.Font.GothamSemibold
 modeBtn.TextSize = 10
-Instance.new("UICorner", modeBtn).CornerRadius = UDim.new(0, 6)
+Instance.new("UICorner", modeBtn).CornerRadius = UDim.new(0, 7)
 local modeSt = Instance.new("UIStroke", modeBtn)
 modeSt.Color = C_BORDER
 modeSt.Thickness = 1
-attachHoverTween(modeBtn, function() return C_BG end)
+attachHoverTween(modeBtn, function() return C_CARD end)
 
 local syncVvxBtn = Instance.new("TextButton", header)
-syncVvxBtn.Position = UDim2.new(1, -124, 0, 9)
-syncVvxBtn.Size = UDim2.fromOffset(58, 22)
-syncVvxBtn.BackgroundColor3 = C_BG
+syncVvxBtn.Position = UDim2.new(1, -130, 0, 10)
+syncVvxBtn.Size = UDim2.fromOffset(62, 24)
+syncVvxBtn.BackgroundColor3 = C_CARD
 syncVvxBtn.Text = "↻ VVX"
 syncVvxBtn.TextColor3 = C_TEXT
 syncVvxBtn.Font = Enum.Font.GothamSemibold
 syncVvxBtn.TextSize = 10
-Instance.new("UICorner", syncVvxBtn).CornerRadius = UDim.new(0, 6)
+Instance.new("UICorner", syncVvxBtn).CornerRadius = UDim.new(0, 7)
 local vvxSt = Instance.new("UIStroke", syncVvxBtn)
 vvxSt.Color = C_BORDER
 vvxSt.Thickness = 1
-attachHoverTween(syncVvxBtn, function() return C_BG end)
+attachHoverTween(syncVvxBtn, function() return C_CARD end)
 
 local minBtn = Instance.new("TextButton", header)
-minBtn.Position = UDim2.new(1, -60, 0, 9)
-minBtn.Size = UDim2.fromOffset(22, 22)
-minBtn.BackgroundColor3 = C_BG
+minBtn.Position = UDim2.new(1, -62, 0, 10)
+minBtn.Size = UDim2.fromOffset(24, 24)
+minBtn.BackgroundColor3 = C_CARD
 minBtn.Text = "—"
 minBtn.TextColor3 = C_MUTED
 minBtn.Font = Enum.Font.GothamBold
-minBtn.TextSize = 11
-Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
-attachHoverTween(minBtn, function() return C_BG end)
+minBtn.TextSize = 12
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 7)
+attachHoverTween(minBtn, function() return C_CARD end)
 
 local closeBtn = Instance.new("TextButton", header)
-closeBtn.Position = UDim2.new(1, -32, 0, 9)
-closeBtn.Size = UDim2.fromOffset(22, 22)
-closeBtn.BackgroundColor3 = Color3.fromRGB(40, 22, 26)
+closeBtn.Position = UDim2.new(1, -34, 0, 10)
+closeBtn.Size = UDim2.fromOffset(24, 24)
+closeBtn.BackgroundColor3 = Color3.fromRGB(43, 24, 29)
 closeBtn.Text = "✕"
 closeBtn.TextColor3 = Color3.fromRGB(248, 113, 113)
 closeBtn.Font = Enum.Font.GothamBold
 closeBtn.TextSize = 11
-Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
-attachHoverTween(closeBtn, function() return Color3.fromRGB(40, 22, 26) end)
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 7)
+attachHoverTween(closeBtn, function() return Color3.fromRGB(43, 24, 29) end)
 closeBtn.MouseButton1Click:Connect(function()
 	RUN.cancelled = true
 	S.running = false
-	sg:Destroy()
+	S.continuousHop = false
+	S.relistingAll = false
+	S.unlistingAll = false
+	pcall(function()
+		TweenService:Create(mainScale, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Scale = 0.88 }):Play()
+		TweenService:Create(main, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { BackgroundTransparency = 1 }):Play()
+	end)
+	task.delay(0.17, function()
+		if sg and sg.Parent then sg:Destroy() end
+	end)
 end)
 
 local body = Instance.new("Frame", main)
@@ -4051,67 +4139,109 @@ body.BackgroundTransparency = 1
 minBtn.MouseButton1Click:Connect(function()
 	isMinimized = not isMinimized
 	minBtn.Text = isMinimized and "+" or "—"
-	body.Visible = not isMinimized
+	if not isMinimized then body.Visible = true end
 	pcall(function()
-		TweenService:Create(main, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		local tw = TweenService:Create(main, TweenInfo.new(0.24, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
 			Size = UDim2.fromOffset(FULL_W, isMinimized and MINI_H or FULL_H),
-		}):Play()
+		})
+		tw.Completed:Connect(function()
+			if isMinimized then body.Visible = false end
+		end)
+		tw:Play()
 	end)
 end)
 
--- Unified 3-column Metric Strip (clean linear surface)
-local kpiCard = Instance.new("Frame", body)
-kpiCard.Position = UDim2.fromOffset(12, 4)
-kpiCard.Size = UDim2.new(1, -24, 0, 48)
-kpiCard.BackgroundColor3 = C_CARD
-kpiCard.BorderSizePixel = 0
-Instance.new("UICorner", kpiCard).CornerRadius = UDim.new(0, 9)
-local kpiSt = Instance.new("UIStroke", kpiCard)
-kpiSt.Color = C_BORDER
-kpiSt.Thickness = 1
+-- Smooth entrance pop-in animation
+pcall(function()
+	TweenService:Create(mainScale, TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+end)
+
+local function makeSectionBlock(yPos: number, height: number, titleTxt: string): (Frame, TextLabel)
+	local blk = Instance.new("Frame", body)
+	blk.Position = UDim2.fromOffset(14, yPos)
+	blk.Size = UDim2.new(1, -28, 0, height)
+	blk.BackgroundColor3 = C_BLOCK
+	blk.BorderSizePixel = 0
+	Instance.new("UICorner", blk).CornerRadius = UDim.new(0, 11)
+	local st = Instance.new("UIStroke", blk)
+	st.Color = C_BORDER
+	st.Thickness = 1
+
+	local hdr = Instance.new("TextLabel", blk)
+	hdr.Position = UDim2.fromOffset(12, 7)
+	hdr.Size = UDim2.new(0.50, -12, 0, 12)
+	hdr.BackgroundTransparency = 1
+	hdr.Text = titleTxt
+	hdr.TextColor3 = C_MUTED
+	hdr.Font = Enum.Font.GothamBold
+	hdr.TextSize = 9
+	hdr.TextXAlignment = Enum.TextXAlignment.Left
+
+	local rightTag = Instance.new("TextLabel", blk)
+	rightTag.Position = UDim2.new(0.45, 0, 0, 7)
+	rightTag.Size = UDim2.new(0.55, -12, 0, 12)
+	rightTag.BackgroundTransparency = 1
+	rightTag.Text = ""
+	rightTag.TextColor3 = C_CYAN
+	rightTag.Font = Enum.Font.GothamMedium
+	rightTag.TextSize = 9
+	rightTag.TextXAlignment = Enum.TextXAlignment.Right
+	rightTag.TextTruncate = Enum.TextTruncate.AtEnd
+
+	return blk, rightTag
+end
+
+-- BLOCK 1: Metrics & Live Status (y=10, h=92)
+local metricsBlk, liveStateLbl = makeSectionBlock(10, 92, "ЭКОНОМИКА И СТОЙКА")
+liveStateLbl.Text = "Ready"
+
+local metricsGrid = Instance.new("Frame", metricsBlk)
+metricsGrid.Position = UDim2.fromOffset(4, 24)
+metricsGrid.Size = UDim2.new(1, -8, 1, -28)
+metricsGrid.BackgroundTransparency = 1
 
 local function makeMetricCol(xScale: number, wScale: number, titleTxt: string, valCol: Color3, hasRightSep: boolean)
-	local col = Instance.new("Frame", kpiCard)
+	local col = Instance.new("Frame", metricsGrid)
 	col.Position = UDim2.new(xScale, 0, 0, 0)
 	col.Size = UDim2.new(wScale, 0, 1, 0)
 	col.BackgroundTransparency = 1
 
 	local lbl = Instance.new("TextLabel", col)
-	lbl.Position = UDim2.fromOffset(10, 4)
-	lbl.Size = UDim2.new(1, -14, 0, 11)
+	lbl.Position = UDim2.fromOffset(10, 2)
+	lbl.Size = UDim2.new(1, -14, 0, 12)
 	lbl.BackgroundTransparency = 1
 	lbl.Text = titleTxt
 	lbl.TextColor3 = C_MUTED
 	lbl.Font = Enum.Font.GothamMedium
-	lbl.TextSize = 9
+	lbl.TextSize = 10
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
 
 	local val = Instance.new("TextLabel", col)
 	val.Position = UDim2.fromOffset(10, 16)
-	val.Size = UDim2.new(1, -14, 0, 16)
+	val.Size = UDim2.new(1, -14, 0, 20)
 	val.BackgroundTransparency = 1
 	val.Text = "—"
 	val.TextColor3 = valCol
 	val.Font = Enum.Font.GothamBold
-	val.TextSize = 13
+	val.TextSize = 16
 	val.TextXAlignment = Enum.TextXAlignment.Left
 	val.TextTruncate = Enum.TextTruncate.AtEnd
 
 	local sub = Instance.new("TextLabel", col)
-	sub.Position = UDim2.fromOffset(10, 33)
-	sub.Size = UDim2.new(1, -14, 0, 11)
+	sub.Position = UDim2.fromOffset(10, 38)
+	sub.Size = UDim2.new(1, -14, 0, 12)
 	sub.BackgroundTransparency = 1
 	sub.Text = "+0"
 	sub.TextColor3 = C_MUTED
 	sub.Font = Enum.Font.Gotham
-	sub.TextSize = 9
+	sub.TextSize = 10
 	sub.TextXAlignment = Enum.TextXAlignment.Left
 	sub.TextTruncate = Enum.TextTruncate.AtEnd
 
 	if hasRightSep then
 		local sep = Instance.new("Frame", col)
-		sep.Position = UDim2.new(1, -1, 0, 8)
-		sep.Size = UDim2.new(0, 1, 1, -16)
+		sep.Position = UDim2.new(1, -1, 0, 6)
+		sep.Size = UDim2.new(0, 1, 1, -12)
 		sep.BackgroundColor3 = C_BORDER
 		sep.BorderSizePixel = 0
 	end
@@ -4119,32 +4249,36 @@ local function makeMetricCol(xScale: number, wScale: number, titleTxt: string, v
 end
 
 local gemsValLbl, gemsSubLbl = makeMetricCol(0.00, 0.33, "Gems", C_CYAN, true)
-local coinsValLbl, coinsSubLbl = makeMetricCol(0.33, 0.33, "Coins", Color3.fromRGB(251, 191, 36), true)
+local coinsValLbl, coinsSubLbl = makeMetricCol(0.33, 0.33, "Coins", C_AMBER, true)
 local boothValLbl, boothSubLbl = makeMetricCol(0.66, 0.34, "Booth / Server", C_TEXT, false)
 
--- Action Row: Start/Stop (70%) + Hop Server (28%)
-local actionRow = Instance.new("Frame", body)
-actionRow.Position = UDim2.fromOffset(12, 58)
-actionRow.Size = UDim2.new(1, -24, 0, 32)
+-- BLOCK 2: Primary Booth & Server Actions (y=110, h=102)
+local actionsBlk, queueStateLbl = makeSectionBlock(110, 102, "УПРАВЛЕНИЕ СТОЙКОЙ")
+queueStateLbl.TextColor3 = C_MUTED
+queueStateLbl.Text = "Queue: 0 • Trash: 0"
+
+local actionRow = Instance.new("Frame", actionsBlk)
+actionRow.Position = UDim2.fromOffset(10, 25)
+actionRow.Size = UDim2.new(1, -20, 0, 34)
 actionRow.BackgroundTransparency = 1
 
 local startBtn = Instance.new("TextButton", actionRow)
-startBtn.Size = UDim2.new(0.70, 0, 1, 0)
+startBtn.Size = UDim2.new(0.66, 0, 1, 0)
 startBtn.BackgroundColor3 = C_GREEN
 startBtn.TextColor3 = C_TEXT
 startBtn.Font = Enum.Font.GothamBold
-startBtn.TextSize = 11
+startBtn.TextSize = 12
 startBtn.Text = "▶  Start Auto-Seller"
 Instance.new("UICorner", startBtn).CornerRadius = UDim.new(0, 8)
 attachHoverTween(startBtn, function() return S.running and C_RED or C_GREEN end)
 
 local hopNowBtn = Instance.new("TextButton", actionRow)
-hopNowBtn.Position = UDim2.new(0.72, 0, 0, 0)
-hopNowBtn.Size = UDim2.new(0.28, 0, 1, 0)
+hopNowBtn.Position = UDim2.new(0.68, 0, 0, 0)
+hopNowBtn.Size = UDim2.new(0.32, 0, 1, 0)
 hopNowBtn.BackgroundColor3 = C_CARD
 hopNowBtn.TextColor3 = Color3.fromRGB(196, 181, 253)
 hopNowBtn.Font = Enum.Font.GothamSemibold
-hopNowBtn.TextSize = 10
+hopNowBtn.TextSize = 11
 hopNowBtn.Text = "Hop Srv ↗"
 Instance.new("UICorner", hopNowBtn).CornerRadius = UDim.new(0, 8)
 local hopSt = Instance.new("UIStroke", hopNowBtn)
@@ -4155,44 +4289,9 @@ attachHoverTween(hopNowBtn, function()
 	return S.continuousHop and Color3.fromRGB(127, 29, 29) or C_CARD
 end)
 
--- Clean 2x3 Control Grid (neutral surfaces + subtle border accent when active)
-local function makeSwitchBtn(parent: Instance, xS: number, wS: number, txt: string): (TextButton, UIStroke)
-	local b = Instance.new("TextButton", parent)
-	b.Position = UDim2.new(xS, 0, 0, 0)
-	b.Size = UDim2.new(wS, 0, 1, 0)
-	b.BackgroundColor3 = C_CARD
-	b.TextColor3 = C_TEXT
-	b.Font = Enum.Font.GothamSemibold
-	b.TextSize = 10
-	b.Text = txt
-	b.TextTruncate = Enum.TextTruncate.AtEnd
-	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 7)
-	local st = Instance.new("UIStroke", b)
-	st.Color = C_BORDER
-	st.Thickness = 1
-	attachHoverTween(b, function() return C_CARD end)
-	return b, st
-end
-
-local row1 = Instance.new("Frame", body)
-row1.Position = UDim2.fromOffset(12, 96)
-row1.Size = UDim2.new(1, -24, 0, 27)
-row1.BackgroundTransparency = 1
-local priceModeBtn, priceSt = makeSwitchBtn(row1, 0.00, 0.49, "Beat Low")
-local multBtn, multSt = makeSwitchBtn(row1, 0.51, 0.49, "Step -500")
-
-local row2 = Instance.new("Frame", body)
-row2.Position = UDim2.fromOffset(12, 128)
-row2.Size = UDim2.new(1, -24, 0, 27)
-row2.BackgroundTransparency = 1
-local trashBtn, trashSt = makeSwitchBtn(row2, 0.00, 0.32, "<1K Coins: ON")
-local boothAutoBtn, boothAutoSt = makeSwitchBtn(row2, 0.34, 0.32, "Auto Booth: ON")
-local autoHopBtn, autoHopSt = makeSwitchBtn(row2, 0.68, 0.32, "AutoHop: ON")
-
--- Split Row 3: "Снять с продажи" (49%) + "Перевыставить" (49%)
-local row3 = Instance.new("Frame", body)
-row3.Position = UDim2.fromOffset(12, 160)
-row3.Size = UDim2.new(1, -24, 0, 27)
+local row3 = Instance.new("Frame", actionsBlk)
+row3.Position = UDim2.fromOffset(10, 64)
+row3.Size = UDim2.new(1, -20, 0, 30)
 row3.BackgroundTransparency = 1
 
 local unlistAllBtn = Instance.new("TextButton", row3)
@@ -4201,10 +4300,10 @@ unlistAllBtn.Size = UDim2.new(0.49, 0, 1, 0)
 unlistAllBtn.BackgroundColor3 = Color3.fromRGB(43, 24, 29)
 unlistAllBtn.TextColor3 = Color3.fromRGB(252, 165, 165)
 unlistAllBtn.Font = Enum.Font.GothamBold
-unlistAllBtn.TextSize = 10
+unlistAllBtn.TextSize = 11
 unlistAllBtn.Text = "Снять с продажи"
 unlistAllBtn.TextTruncate = Enum.TextTruncate.AtEnd
-Instance.new("UICorner", unlistAllBtn).CornerRadius = UDim.new(0, 7)
+Instance.new("UICorner", unlistAllBtn).CornerRadius = UDim.new(0, 8)
 local unlistSt = Instance.new("UIStroke", unlistAllBtn)
 unlistSt.Color = Color3.fromRGB(248, 113, 113)
 unlistSt.Thickness = 1
@@ -4219,10 +4318,10 @@ relistAllBtn.Size = UDim2.new(0.49, 0, 1, 0)
 relistAllBtn.BackgroundColor3 = Color3.fromRGB(20, 36, 54)
 relistAllBtn.TextColor3 = Color3.fromRGB(125, 211, 252)
 relistAllBtn.Font = Enum.Font.GothamBold
-relistAllBtn.TextSize = 10
+relistAllBtn.TextSize = 11
 relistAllBtn.Text = "Перевыставить"
 relistAllBtn.TextTruncate = Enum.TextTruncate.AtEnd
-Instance.new("UICorner", relistAllBtn).CornerRadius = UDim.new(0, 7)
+Instance.new("UICorner", relistAllBtn).CornerRadius = UDim.new(0, 8)
 local relistSt = Instance.new("UIStroke", relistAllBtn)
 relistSt.Color = C_CYAN
 relistSt.Thickness = 1
@@ -4231,69 +4330,61 @@ attachHoverTween(relistAllBtn, function()
 	return S.relistingAll and Color3.fromRGB(14, 116, 144) or Color3.fromRGB(20, 36, 54)
 end)
 
--- Compact Status Strip
-local infoPillLbl = Instance.new("TextLabel", body)
-infoPillLbl.Position = UDim2.fromOffset(14, 192)
-infoPillLbl.Size = UDim2.new(1, -28, 0, 14)
-infoPillLbl.BackgroundTransparency = 1
-infoPillLbl.Text = "VVX syncing...  •  Trash: 0  •  Queue: 0"
-infoPillLbl.TextColor3 = C_MUTED
-infoPillLbl.Font = Enum.Font.GothamMedium
-infoPillLbl.TextSize = 9
-infoPillLbl.TextXAlignment = Enum.TextXAlignment.Left
-infoPillLbl.TextTruncate = Enum.TextTruncate.AtEnd
+-- BLOCK 3: Settings & Anti-AFK (y=220, h=128)
+local settingsBlk, vvxSummaryLbl = makeSectionBlock(220, 128, "НАСТРОЙКИ И ЗАЩИТА")
+vvxSummaryLbl.TextColor3 = C_MUTED
+vvxSummaryLbl.Text = "VVX syncing..."
 
--- Clean Terminal Log Panel
-local logFrame = Instance.new("Frame", body)
-logFrame.Position = UDim2.fromOffset(12, 210)
-logFrame.Size = UDim2.new(1, -24, 1, -220)
-logFrame.BackgroundColor3 = C_TERM
-logFrame.BorderSizePixel = 0
-Instance.new("UICorner", logFrame).CornerRadius = UDim.new(0, 9)
-local lfStroke = Instance.new("UIStroke", logFrame)
-lfStroke.Color = C_BORDER
-lfStroke.Thickness = 1
-
-local logScroll = Instance.new("ScrollingFrame", logFrame)
-logScroll.Position = UDim2.fromOffset(6, 5)
-logScroll.Size = UDim2.new(1, -12, 1, -10)
-logScroll.BackgroundTransparency = 1
-logScroll.BorderSizePixel = 0
-logScroll.ScrollBarThickness = 3
-logScroll.ScrollBarImageColor3 = C_BORDER
-logScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-logScroll.CanvasSize = UDim2.fromOffset(0, 0)
-
-local logLayout = Instance.new("UIListLayout", logScroll)
-logLayout.SortOrder = Enum.SortOrder.LayoutOrder
-logLayout.Padding = UDim.new(0, 2)
-
-local logPool: { TextLabel } = {}
-for i = 1, 24 do
-	local line = Instance.new("TextLabel", logScroll)
-	line.LayoutOrder = i
-	line.Size = UDim2.new(1, -6, 0, 13)
-	line.AutomaticSize = Enum.AutomaticSize.Y
-	line.BackgroundTransparency = 1
-	line.Font = Enum.Font.Code
-	line.TextSize = 10
-	line.TextWrapped = true
-	line.TextXAlignment = Enum.TextXAlignment.Left
-	line.TextYAlignment = Enum.TextYAlignment.Top
-	line.Visible = false
-	table.insert(logPool, line)
+local function makeSwitchBtn(parent: Instance, xS: number, wS: number, txt: string): (TextButton, UIStroke)
+	local b = Instance.new("TextButton", parent)
+	b.Position = UDim2.new(xS, 0, 0, 0)
+	b.Size = UDim2.new(wS, 0, 1, 0)
+	b.BackgroundColor3 = C_CARD
+	b.TextColor3 = C_TEXT
+	b.Font = Enum.Font.GothamSemibold
+	b.TextSize = 10
+	b.Text = txt
+	b.TextTruncate = Enum.TextTruncate.AtEnd
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+	local st = Instance.new("UIStroke", b)
+	st.Color = C_BORDER
+	st.Thickness = 1
+	attachHoverTween(b, function() return C_CARD end)
+	return b, st
 end
 
-local function colorForLogLine(txt: string): Color3
-	if txt:find("[LISTED]", 1, true) then return Color3.fromRGB(74, 222, 128) end
-	if txt:find("[VVX]", 1, true) then return Color3.fromRGB(56, 189, 248) end
-	if txt:find("[DROP", 1, true) or txt:find("[CD]", 1, true) then return Color3.fromRGB(251, 146, 60) end
-	if txt:find("[COINS]", 1, true) then return Color3.fromRGB(250, 204, 21) end
-	if txt:find("[HOP]", 1, true) then return Color3.fromRGB(192, 132, 252) end
-	if txt:find("[SKIP]", 1, true) or txt:find("[FAIL]", 1, true) or txt:find("[UNLIST]", 1, true) then return Color3.fromRGB(248, 113, 113) end
-	if txt:find("[DONE]", 1, true) then return Color3.fromRGB(52, 211, 153) end
-	return Color3.fromRGB(185, 195, 208)
-end
+local row1 = Instance.new("Frame", settingsBlk)
+row1.Position = UDim2.fromOffset(10, 25)
+row1.Size = UDim2.new(1, -20, 0, 29)
+row1.BackgroundTransparency = 1
+local priceModeBtn, priceSt = makeSwitchBtn(row1, 0.00, 0.49, "Price: Beat Low")
+local multBtn, multSt = makeSwitchBtn(row1, 0.51, 0.49, "Step: -500")
+
+local row2 = Instance.new("Frame", settingsBlk)
+row2.Position = UDim2.fromOffset(10, 59)
+row2.Size = UDim2.new(1, -20, 0, 29)
+row2.BackgroundTransparency = 1
+local trashBtn, trashSt = makeSwitchBtn(row2, 0.00, 0.49, "<1K -> Coins: ON")
+local boothAutoBtn, boothAutoSt = makeSwitchBtn(row2, 0.51, 0.49, "Auto Booth: ON")
+
+local row4 = Instance.new("Frame", settingsBlk)
+row4.Position = UDim2.fromOffset(10, 93)
+row4.Size = UDim2.new(1, -20, 0, 29)
+row4.BackgroundTransparency = 1
+local autoHopBtn, autoHopSt = makeSwitchBtn(row4, 0.00, 0.49, "AutoHop: ON")
+local antiAfkBtn, antiAfkSt = makeSwitchBtn(row4, 0.51, 0.49, "Anti-AFK (20m): ON")
+
+-- Clean Footer Pill (no logs, just compact protection & VVX status)
+local footerLbl = Instance.new("TextLabel", body)
+footerLbl.Position = UDim2.fromOffset(16, 353)
+footerLbl.Size = UDim2.new(1, -32, 0, 14)
+footerLbl.BackgroundTransparency = 1
+footerLbl.Text = "Anti-AFK (20m+): ACTIVE  •  Resets: 0"
+footerLbl.TextColor3 = Color3.fromRGB(74, 222, 128)
+footerLbl.Font = Enum.Font.GothamMedium
+footerLbl.TextSize = 10
+footerLbl.TextXAlignment = Enum.TextXAlignment.Left
+footerLbl.TextTruncate = Enum.TextTruncate.AtEnd
 
 local STEP_PRESETS = {
 	{ mode = "flat_500", flat = 500, mult = 0.90 },
@@ -4342,6 +4433,12 @@ autoHopBtn.MouseButton1Click:Connect(function()
 	if updateUI then updateUI(true) end
 end)
 
+antiAfkBtn.MouseButton1Click:Connect(function()
+	CONFIG.AntiAfkEnabled = not CONFIG.AntiAfkEnabled
+	saveLearnedSpec()
+	if updateUI then updateUI(true) end
+end)
+
 hopNowBtn.MouseButton1Click:Connect(function()
 	toggleContinuousHop()
 end)
@@ -4368,7 +4465,7 @@ end)
 
 startBtn.MouseButton1Click:Connect(function()
 	if not S.ready then
-		logMsg("Still connecting to MultiboxFramework...")
+		logMsg("Connecting to MultiboxFramework...")
 		return
 	end
 	S.running = not S.running
@@ -4380,9 +4477,8 @@ startBtn.MouseButton1Click:Connect(function()
 end)
 
 local function styleToggle(btn: TextButton, st: UIStroke, active: boolean, accentCol: Color3)
-	btn.TextColor3 = active and C_TEXT or C_MUTED
-	st.Color = active and accentCol or C_BORDER
-	st.Transparency = active and 0.45 or 0
+	smoothSet(btn, { TextColor3 = active and C_TEXT or C_MUTED }, 0.16)
+	smoothSet(st, { Color = active and accentCol or C_BORDER, Transparency = active and 0.35 or 0 }, 0.16)
 end
 
 updateUI = function(skipStatsRefresh: boolean?)
@@ -4399,69 +4495,140 @@ updateUI = function(skipStatsRefresh: boolean?)
 	coinsSubLbl.Text = "+" .. formatCompact(S.coinsEarned) .. " session"
 	boothValLbl.Text = string.format("%d / %d", S.listedCount, S.listedMaxSlots)
 	boothSubLbl.Text = string.format("%d/%d • %s", curP, maxP, S.atBooth and "SELL UI" or "IDLE")
-	boothValLbl.TextColor3 = S.atBooth and Color3.fromRGB(74, 222, 128) or C_TEXT
+	smoothSet(boothValLbl, { TextColor3 = S.atBooth and Color3.fromRGB(74, 222, 128) or C_TEXT }, 0.18)
 
 	local vvxTag = S.vvxCount > 0
-		and string.format("VVX %s: %d (%d duped)", S.vvxSource, S.vvxCount, S.vvxDupedCount)
+		and string.format("VVX %s: %d (%d dupes)", S.vvxSource, S.vvxCount, S.vvxDupedCount)
 		or "VVX: built-in"
-	infoPillLbl.Text = string.format("%s  •  Trash: %d  •  Queue: %d", vvxTag, S.lastTrashCount, S.lastSellCount)
+	vvxSummaryLbl.Text = vvxTag
+	queueStateLbl.Text = string.format("Queue: %d  •  Trash: %d", S.lastSellCount, S.lastTrashCount)
+	liveStateLbl.Text = S.lastStatus or "Ready"
 	syncVvxBtn.Text = S.vvxLoading and "..." or "↻ VVX"
 
-	statusDot.BackgroundColor3 = S.running and Color3.fromRGB(74, 222, 128)
+	local dotCol = S.running and Color3.fromRGB(74, 222, 128)
+		or (S.continuousHop and Color3.fromRGB(192, 132, 252))
 		or (S.atBooth and C_CYAN or C_MUTED)
+	smoothSet(statusDot, { BackgroundColor3 = dotCol }, 0.2)
 
 	if CONFIG.UndercutMode == "flat_500" then
-		multBtn.Text = "Step -" .. formatCompact(CONFIG.UndercutFlat or 500)
+		multBtn.Text = "Step: -" .. formatCompact(CONFIG.UndercutFlat or 500)
 	elseif CONFIG.PriceMode == "beat_lowest" then
 		local pctOff = math.max(1, math.floor((1 - CONFIG.PriceMultiplier) * 100 + 0.5))
-		multBtn.Text = string.format("Step -%d%%", pctOff)
+		multBtn.Text = string.format("Step: -%d%%", pctOff)
 	else
-		multBtn.Text = string.format("Rate %d%%", math.floor(CONFIG.PriceMultiplier * 100 + 0.5))
+		multBtn.Text = string.format("Rate: %d%%", math.floor(CONFIG.PriceMultiplier * 100 + 0.5))
 	end
-	trashBtn.Text = CONFIG.SellTrashForCoins and "<1K Coins: ON" or "<1K Coins: OFF"
+	trashBtn.Text = CONFIG.SellTrashForCoins and "<1K -> Coins: ON" or "<1K -> Coins: OFF"
 	boothAutoBtn.Text = CONFIG.AutoTriggerAtBooth and "Auto Booth: ON" or "Auto Booth: OFF"
 	modeBtn.Text = CONFIG.Mode == "booth" and "Booth UI" or "Auction"
-	priceModeBtn.Text = CONFIG.PriceMode == "beat_lowest" and "Beat Low" or "Vaulted"
+	priceModeBtn.Text = CONFIG.PriceMode == "beat_lowest" and "Price: Beat Low" or "Price: Vaulted"
 	autoHopBtn.Text = CONFIG.AutoHopEnabled and "AutoHop: ON" or "AutoHop: OFF"
+	antiAfkBtn.Text = CONFIG.AntiAfkEnabled and "Anti-AFK (20m): ON" or "Anti-AFK (20m): OFF"
+
 	hopNowBtn.Text = S.continuousHop and string.format("Stop (%d)", math.max(1, S.hopAttempt))
 		or (S.hopping and "Hopping..." or "Hop Srv ↗")
-	hopNowBtn.BackgroundColor3 = S.continuousHop and Color3.fromRGB(127, 29, 29) or C_CARD
-	hopNowBtn.TextColor3 = S.continuousHop and C_TEXT or Color3.fromRGB(196, 181, 253)
-	hopSt.Color = S.continuousHop and C_RED or Color3.fromRGB(124, 58, 237)
+	smoothSet(hopNowBtn, {
+		BackgroundColor3 = S.continuousHop and Color3.fromRGB(127, 29, 29) or C_CARD,
+		TextColor3 = S.continuousHop and C_TEXT or Color3.fromRGB(196, 181, 253),
+	}, 0.18)
+	smoothSet(hopSt, { Color = S.continuousHop and C_RED or Color3.fromRGB(124, 58, 237) }, 0.18)
 
 	styleToggle(priceModeBtn, priceSt, true, C_CYAN)
 	styleToggle(multBtn, multSt, true, C_BORDER)
-	styleToggle(trashBtn, trashSt, CONFIG.SellTrashForCoins, Color3.fromRGB(251, 191, 36))
+	styleToggle(trashBtn, trashSt, CONFIG.SellTrashForCoins, C_AMBER)
 	styleToggle(boothAutoBtn, boothAutoSt, CONFIG.AutoTriggerAtBooth, C_CYAN)
 	styleToggle(autoHopBtn, autoHopSt, CONFIG.AutoHopEnabled, Color3.fromRGB(74, 222, 128))
+	styleToggle(antiAfkBtn, antiAfkSt, CONFIG.AntiAfkEnabled, Color3.fromRGB(52, 211, 153))
 
 	startBtn.Text = S.running and "■  Stop Seller" or "▶  Start Seller"
-	startBtn.BackgroundColor3 = S.running and C_RED or C_GREEN
+	smoothSet(startBtn, { BackgroundColor3 = S.running and C_RED or C_GREEN }, 0.18)
 
 	unlistAllBtn.Text = (S.unlistingAll and not S.relistingAll)
 		and (S.unlistProgress ~= "" and S.unlistProgress or "Снимаю...")
 		or "Снять с продажи"
-	unlistAllBtn.BackgroundColor3 = (S.unlistingAll and not S.relistingAll)
-		and Color3.fromRGB(153, 27, 27) or Color3.fromRGB(43, 24, 29)
+	smoothSet(unlistAllBtn, {
+		BackgroundColor3 = (S.unlistingAll and not S.relistingAll)
+			and Color3.fromRGB(153, 27, 27) or Color3.fromRGB(43, 24, 29),
+	}, 0.18)
 
 	relistAllBtn.Text = S.relistingAll
 		and (S.unlistProgress ~= "" and S.unlistProgress or "Перевыставляю...")
 		or "Перевыставить"
-	relistAllBtn.BackgroundColor3 = S.relistingAll
-		and Color3.fromRGB(14, 116, 144) or Color3.fromRGB(20, 36, 54)
+	smoothSet(relistAllBtn, {
+		BackgroundColor3 = S.relistingAll
+			and Color3.fromRGB(14, 116, 144) or Color3.fromRGB(20, 36, 54),
+	}, 0.18)
 
-	for i = 1, #logPool do
-		local lineLbl = logPool[i]
-		local txt = S.logs[i]
-		if txt then
-			lineLbl.Text = txt
-			lineLbl.TextColor3 = colorForLogLine(txt)
-			lineLbl.Visible = true
+	footerLbl.Text = CONFIG.AntiAfkEnabled
+		and string.format("Anti-AFK (20m+): ACTIVE  •  Resets: %d", S.antiAfkCount)
+		or "Anti-AFK (20m+): OFF"
+	smoothSet(footerLbl, {
+		TextColor3 = CONFIG.AntiAfkEnabled and Color3.fromRGB(74, 222, 128) or C_MUTED,
+	}, 0.18)
+end
+
+-- Gentle breathing status dot pulse animation
+task.spawn(function()
+	while not RUN.cancelled and sg.Parent do
+		local active = S.running or S.continuousHop or S.relistingAll or S.unlistingAll
+		if active then
+			pcall(function()
+				TweenService:Create(statusDot, TweenInfo.new(0.65, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), { BackgroundTransparency = 0.55 }):Play()
+			end)
+			task.wait(0.65)
+			pcall(function()
+				TweenService:Create(statusDot, TweenInfo.new(0.65, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), { BackgroundTransparency = 0 }):Play()
+			end)
+			task.wait(0.65)
 		else
-			lineLbl.Visible = false
+			if statusDot.BackgroundTransparency ~= 0 then
+				statusDot.BackgroundTransparency = 0
+			end
+			task.wait(0.5)
 		end
 	end
+end)
+
+-- Anti-AFK (prevents 20-minute Roblox idle kick via Idled hook + 150s proactive reset)
+local function performAntiAfkNudge()
+	local okVu = pcall(function()
+		local vu = game:GetService("VirtualUser")
+		vu:CaptureController()
+		vu:ClickButton2(Vector2.new(0, 0))
+	end)
+	if not okVu and VirtualInputManager then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.RightControl, false, game)
+			task.wait(0.03)
+			VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.RightControl, false, game)
+		end)
+	end
+	S.antiAfkCount += 1
+	S.lastAntiAfkAt = os.clock()
+	if updateUI then pcall(updateUI, true) end
 end
+
+local idleConn: RBXScriptConnection? = nil
+idleConn = LocalPlayer.Idled:Connect(function()
+	if RUN.cancelled then
+		if idleConn then idleConn:Disconnect() end
+		return
+	end
+	if CONFIG.AntiAfkEnabled then
+		performAntiAfkNudge()
+	end
+end)
+
+task.spawn(function()
+	while not RUN.cancelled do
+		task.wait(150)
+		if RUN.cancelled then break end
+		if CONFIG.AntiAfkEnabled then
+			performAntiAfkNudge()
+		end
+	end
+	if idleConn then idleConn:Disconnect() end
+end)
 
 task.spawn(function()
 	loadSavedConfig()
