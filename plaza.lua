@@ -1142,15 +1142,97 @@ local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAnce
 	return okSig
 end
 
-local function setBoxText(box: TextBox, val: string)
+local DIGIT_KEYCODES: { [string]: Enum.KeyCode } = {
+	["0"] = Enum.KeyCode.Zero, ["1"] = Enum.KeyCode.One, ["2"] = Enum.KeyCode.Two,
+	["3"] = Enum.KeyCode.Three, ["4"] = Enum.KeyCode.Four, ["5"] = Enum.KeyCode.Five,
+	["6"] = Enum.KeyCode.Six, ["7"] = Enum.KeyCode.Seven, ["8"] = Enum.KeyCode.Eight,
+	["9"] = Enum.KeyCode.Nine,
+}
+
+local function setBoxText(box: TextBox, val: string, useKeystrokes: boolean?)
+	local prevSel = box.Selectable
+	pcall(function() box.Selectable = true end)
+	pcall(function() GuiService.SelectedObject = box end)
 	pcall(function() box:CaptureFocus() end)
-	task.wait(0.03)
-	box.Text = val
-	task.wait(0.04)
+	task.wait(0.05)
+
+	if useKeystrokes and VirtualInputManager then
+		box.Text = ""
+		for _ = 1, 4 do
+			pcall(function()
+				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Backspace, false, game)
+				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Backspace, false, game)
+			end)
+		end
+		task.wait(0.02)
+		for i = 1, #val do
+			local ch = val:sub(i, i)
+			local kc = DIGIT_KEYCODES[ch]
+			if kc then
+				pcall(function()
+					VirtualInputManager:SendKeyEvent(true, kc, false, game)
+					task.wait(0.015)
+					VirtualInputManager:SendKeyEvent(false, kc, false, game)
+				end)
+			end
+		end
+		task.wait(0.03)
+	end
+
+	if stripRichText(box.Text) ~= val then
+		box.Text = val
+		task.wait(0.03)
+	end
+	if type(getconnections) == "function" then
+		pcall(function()
+			fireConnectionsOnSignal(box:GetPropertyChangedSignal("Text"))
+		end)
+	end
 	pcall(function() box:ReleaseFocus(true) end)
+	if type(getconnections) == "function" then
+		fireConnectionsOnSignal(box.FocusLost, true)
+	end
 	if type(firesignal) == "function" then
 		pcall(firesignal, box.FocusLost, true)
 	end
+	pcall(function()
+		if GuiService.SelectedObject == box then GuiService.SelectedObject = nil end
+		box.Selectable = prevSel
+	end)
+end
+
+local function findSellForPriceBox(modal: Instance): TextBox?
+	local sellForLbl: GuiObject? = nil
+	for _, d in ipairs(modal:GetDescendants()) do
+		if d:IsA("TextLabel") and isActuallyVisible(d) then
+			local t = stripRichText(d.Text):lower()
+			if t == "sell for" then
+				sellForLbl = d
+				break
+			end
+		end
+	end
+	local bestBox: TextBox? = nil
+	local bestDist = 1e9
+	for _, d in ipairs(modal:GetDescendants()) do
+		if d:IsA("TextBox") and isActuallyVisible(d) then
+			local ph = stripRichText(d.PlaceholderText):lower()
+			if not ph:find("search", 1, true) and not d.Name:lower():find("search", 1, true) then
+				if sellForLbl then
+					local dx = (d.AbsolutePosition.X + d.AbsoluteSize.X * 0.5) - (sellForLbl.AbsolutePosition.X + sellForLbl.AbsoluteSize.X * 0.5)
+					local dy = (d.AbsolutePosition.Y + d.AbsoluteSize.Y * 0.5) - (sellForLbl.AbsolutePosition.Y + sellForLbl.AbsoluteSize.Y * 0.5)
+					local dist = math.abs(dx) + math.abs(dy)
+					if dist < bestDist then
+						bestDist = dist
+						bestBox = d
+					end
+				else
+					return d
+				end
+			end
+		end
+	end
+	return bestBox
 end
 
 local function scanGuiForSellUnitModal(gui: ScreenGui): (GuiObject?, TextBox?, GuiObject?, GuiObject?, number?, string?)
@@ -1177,8 +1259,8 @@ local function scanGuiForSellUnitModal(gui: ScreenGui): (GuiObject?, TextBox?, G
 		local modal: Instance? = putBtn.Parent
 		while modal and modal ~= gui do
 			if lowestTitle:IsDescendantOf(modal) then
-				local box = modal:FindFirstChildWhichIsA("TextBox", true)
-				if box and isActuallyVisible(box) then
+				local box = findSellForPriceBox(modal)
+				if box then
 					local lowestVal: number? = nil
 					local bestDist = 9999
 					local ltY = lowestTitle.AbsolutePosition.Y
@@ -1221,6 +1303,57 @@ local function scanGuiForSellUnitModal(gui: ScreenGui): (GuiObject?, TextBox?, G
 		end
 	end
 	return nil, nil, nil, nil, nil, nil
+end
+
+local function findListingConfirmModal(): (GuiObject?, GuiObject?, GuiObject?, number?)
+	local function scan(gui: ScreenGui): (GuiObject?, GuiObject?, GuiObject?, number?)
+		if not gui or not gui.Parent or not gui.Enabled then return nil, nil, nil, nil end
+		local confirmBtn: GuiObject? = nil
+		local cancelBtn: GuiObject? = nil
+		local promptLbl: GuiObject? = nil
+		local promptGems: number? = nil
+		for _, d in ipairs(gui:GetDescendants()) do
+			if (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Visible then
+				local raw = d.Text
+				if type(raw) == "string" and #raw >= 5 then
+					local clean = stripRichText(raw)
+					local low = clean:lower()
+					if low == "confirm" and isActuallyVisible(d) then
+						confirmBtn = d :: GuiObject
+					elseif low == "cancel" and isActuallyVisible(d) then
+						cancelBtn = d :: GuiObject
+					elseif (low:find("are you sure you want to list", 1, true) or low:find("listing item", 1, true)) and isActuallyVisible(d) then
+						promptLbl = d :: GuiObject
+						local gStr = low:match("for%s+([%d%.,kmb]+)%s+gem")
+						if gStr then promptGems = parseNumberAbbrev(gStr) end
+					end
+				end
+			end
+		end
+		if confirmBtn and promptLbl then
+			local m: Instance? = confirmBtn.Parent
+			while m and m ~= gui do
+				if promptLbl:IsDescendantOf(m) then
+					return m :: GuiObject, confirmBtn, cancelBtn, promptGems
+				end
+				m = m.Parent
+			end
+		end
+		return nil, nil, nil, nil
+	end
+
+	local cached = S.cachedMpGui
+	if cached and cached.Parent == PlayerGui and cached.Enabled then
+		local m, cf, cn, g = scan(cached)
+		if m then return m, cf, cn, g end
+	end
+	for _, gui in ipairs(PlayerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Name ~= GUI_NAME and gui.Enabled and gui ~= cached then
+			local m, cf, cn, g = scan(gui)
+			if m then return m, cf, cn, g end
+		end
+	end
+	return nil, nil, nil, nil
 end
 
 local function findSellUnitModal(): (GuiObject?, TextBox?, GuiObject?, GuiObject?, number?, string?)
@@ -1493,6 +1626,13 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 end
 
 local function listSingleUnitViaUI(unit: any): (boolean, string)
+	-- Close stale "Listing Item" confirmation popup if left open
+	local oldConf, _, oldConfCancel = findListingConfirmModal()
+	if oldConf and oldConfCancel then
+		clickGuiObj(oldConfCancel, function() return findListingConfirmModal() == nil end)
+		task.wait(0.15)
+	end
+
 	local gui, usedBefore = ensureSellUnitsTabOpen()
 	if not gui then
 		return false, "Open the Booth (Buy/Sell Units window) first"
@@ -1503,7 +1643,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 	end
 	usedBefore = u0 or S.listedCount
 
-	-- Close stale modal if one was left open
+	-- Close stale Sell Unit modal if one was left open
 	local oldModal, _, _, oldCancel = findSellUnitModal()
 	if oldModal and oldCancel then
 		clickGuiObj(oldCancel, function() return findSellUnitModal() == nil end)
@@ -1566,23 +1706,50 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 	end
 
 	local targetPrice = computeQuickPriceForModal(unit, lowestVal)
-	setBoxText(priceBox, tostring(targetPrice))
-	task.wait(0.08)
+	-- Use keystroke typing into Sell For box so game TextChanged/FocusLost updates internal price variable
+	setBoxText(priceBox, tostring(targetPrice), true)
+	task.wait(0.10)
+	local typedNum = tonumber((stripRichText(priceBox.Text):gsub("%D+", "")))
+	if not typedNum or typedNum <= 0 then
+		setBoxText(priceBox, tostring(targetPrice), true)
+		task.wait(0.10)
+	end
 
 	local okPut = clickGuiObj(putBtn, function()
-		return findSellUnitModal() == nil
+		return findSellUnitModal() == nil or findListingConfirmModal() ~= nil
 	end)
 	if not okPut then
 		if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end) end
 		if searchBox then setBoxText(searchBox, "") end
-		return false, "Put on Sale did not confirm"
+		return false, "Put on Sale did not trigger"
 	end
 
-	-- Wait briefly for counter X/10 to increment
-	local deadline = os.clock() + 1.5
+	-- Handle second confirmation popup ("Listing Item: Are you sure you want to list ... for X gems? Confirm / Cancel")
+	local confDeadline = os.clock() + 1.2
+	local confModal, confBtn, confCancel, confGems = nil, nil, nil, nil
+	while os.clock() < confDeadline and not RUN.cancelled do
+		confModal, confBtn, confCancel, confGems = findListingConfirmModal()
+		if confModal then break end
+		task.wait(0.08)
+	end
+	if confModal and confBtn then
+		if confGems ~= nil and (confGems <= 0 or confGems < math.floor(targetPrice * 0.5)) then
+			if confCancel then
+				clickGuiObj(confCancel, function() return findListingConfirmModal() == nil end)
+			end
+			if searchBox then setBoxText(searchBox, "") end
+			return false, string.format("Safety Cancel: prompt showed %s gems (wanted %s)", tostring(confGems), formatCompact(targetPrice))
+		end
+		clickGuiObj(confBtn, function() return findListingConfirmModal() == nil end)
+		task.wait(0.20)
+	end
+
+	-- Wait briefly for counter X/10 to increment (re-grab gui in case tab reopened)
+	local deadline = os.clock() + 1.6
 	local confirmedSlot = false
 	while os.clock() < deadline and not RUN.cancelled do
-		local uNow, mNow = getBoothSlotsFromUI(gui)
+		local curGui = findMarketplaceGui() or gui
+		local uNow, mNow = getBoothSlotsFromUI(curGui)
 		if uNow and mNow then
 			S.listedCount = uNow
 			S.listedMaxSlots = mNow
@@ -1597,7 +1764,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 	if searchBox then setBoxText(searchBox, "") end
 	local lowNote = lowestVal and ("lowest=" .. formatCompact(lowestVal)) or "lowest=N/A"
 	if confirmedSlot then
-		return true, string.format("Put for %s Gems (%s)", formatCompact(targetPrice), lowNote)
+		return true, string.format("Listed for %s Gems (%s)", formatCompact(targetPrice), lowNote)
 	end
 	return true, string.format("Submitted %s Gems (%s)", formatCompact(targetPrice), lowNote)
 end
