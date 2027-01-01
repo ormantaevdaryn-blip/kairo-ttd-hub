@@ -677,6 +677,8 @@ local S = {
 	vvxSource = "local",
 	vvxLoading = false,
 	busyListing = false,
+	unlistingAll = false,
+	unlistProgress = "",
 	serverLowestCache = {} :: { [string]: { price: number, updatedAt: number } },
 	lastServerScanAt = 0,
 	lastStatsRefreshAt = 0,
@@ -3247,6 +3249,133 @@ local function repriceStaleListings(gui: ScreenGui): number
 	return (okRun and tonumber(countDropped)) or 0
 end
 
+local function unlistAllUnitsFromBooth()
+	if S.unlistingAll then
+		S.unlistingAll = false
+		logMsg("[UNLIST] Остановка снятия с продажи...")
+		if updateUI then pcall(updateUI, true) end
+		return
+	end
+	if not S.ready then
+		logMsg("[UNLIST] Ожидание подключения MultiboxFramework...")
+		return
+	end
+	S.running = false
+	S.manualRun = false
+	S.unlistingAll = true
+	S.busyListing = true
+	S.boothTriggeredThisVisit = true
+
+	pcall(function()
+		dismissOkayPopupIfAny()
+		local gui = ensureSellUnitsTabOpen() or reopenMarketplaceBoothIfNeeded()
+		if not gui then
+			logMsg("[UNLIST] Откройте окно стойки (Sell Units), чтобы снять лоты")
+			return
+		end
+
+		refreshCurrencyStats()
+		local removedCount = 0
+		local passGuard = 0
+		while S.unlistingAll and not RUN.cancelled and passGuard < 25 do
+			passGuard += 1
+			refreshCurrencyStats()
+
+			local remaining = {}
+			for _, meta in pairs(S.listingMeta) do
+				table.insert(remaining, meta)
+			end
+			table.sort(remaining, function(a, b) return (a.order or 0) < (b.order or 0) end)
+
+			local activeGui = findMarketplaceGui() or reopenMarketplaceBoothIfNeeded()
+			if not activeGui then
+				logMsg("[UNLIST] Окно стойки закрыто")
+				break
+			end
+
+			if #remaining == 0 then
+				break
+			end
+
+			S.unlistProgress = string.format("Снимаю... (ост. %d)", #remaining)
+			if updateUI then pcall(updateUI, true) end
+
+			local meta = remaining[1]
+			local okRm = unlistSingleSlotViaUI(activeGui, meta)
+			if not okRm then
+				-- Fallback: click first visible occupied right-side slot directly if price matching missed it
+				local targets, scroller = findRightForSaleSlotTargets(activeGui)
+				if #targets == 0 and scroller then
+					pcall(function()
+						local maxY = math.max(0, scroller.AbsoluteCanvasSize.Y - scroller.AbsoluteWindowSize.Y)
+						scroller.CanvasPosition = Vector2.new(0, math.min(maxY, 180))
+					end)
+					task.wait(0.10)
+					targets = findRightForSaleSlotTargets(activeGui)
+				end
+				if #targets > 0 then
+					local beforeCount = S.listedCount
+					clickGuiObj(targets[1].obj, function()
+						return findRemoveConfirmModal() ~= nil or findOkayPopup() ~= nil
+					end, true, true)
+					local dLine = os.clock() + 1.0
+					while os.clock() < dLine and S.unlistingAll and not RUN.cancelled do
+						local rmM, rmY = findRemoveConfirmModal()
+						if rmM and rmY then
+							clickGuiObj(rmY, function() return findRemoveConfirmModal() == nil end, true, true)
+							break
+						end
+						if findOkayPopup() then
+							dismissOkayPopupIfAny()
+							reopenMarketplaceBoothIfNeeded()
+							break
+						end
+						task.wait(0.08)
+					end
+					local wOff = os.clock() + 1.4
+					while os.clock() < wOff and S.unlistingAll and not RUN.cancelled do
+						refreshCurrencyStats()
+						if S.listedCount < beforeCount then
+							okRm = true
+							break
+						end
+						task.wait(0.10)
+					end
+				end
+			end
+
+			if okRm then
+				removedCount += 1
+				S.priceOverrideByUid[meta.uid] = nil
+				logMsg(string.format("[UNLIST] Снят: %s (%s Gems)", meta.name, formatCompact(meta.curPrice)))
+			else
+				logMsg(string.format("[UNLIST] Не удалось снять %s, пробую следующий...", meta.name))
+				-- Wait briefly before retrying remaining
+				task.wait(0.4)
+				if passGuard >= 15 then break end
+			end
+
+			local cdWait = tonumber(CONFIG.PostUnlistCooldown) or 1.9
+			local wt = 0
+			while wt < cdWait and S.unlistingAll and not RUN.cancelled do
+				local step = math.min(0.25, cdWait - wt)
+				task.wait(step)
+				wt += step
+			end
+		end
+
+		refreshCurrencyStats()
+		auditInventory()
+		logMsg(string.format("[UNLIST] Готово! Снято юнитов: %d | На продаже: %d", removedCount, S.listedCount))
+	end)
+
+	S.unlistingAll = false
+	S.unlistProgress = ""
+	S.busyListing = false
+	S.boothTriggeredThisVisit = true
+	if updateUI then pcall(updateUI, false) end
+end
+
 local function executeListUnit(unit: any): (boolean, string)
 	if not S.ready or not S.patchOk then
 		return false, "Framework or IsVaild guard not ready"
@@ -3543,7 +3672,7 @@ sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 sg.Parent = PlayerGui
 
 local FULL_W = 392
-local FULL_H = 424
+local FULL_H = 454
 local MINI_H = 40
 local isMinimized = false
 
@@ -3820,9 +3949,27 @@ local trashBtn, trashSt = makeSwitchBtn(row2, 0.00, 0.32, "<1K Coins: ON")
 local boothAutoBtn, boothAutoSt = makeSwitchBtn(row2, 0.34, 0.32, "Auto Booth: ON")
 local autoHopBtn, autoHopSt = makeSwitchBtn(row2, 0.68, 0.32, "AutoHop: ON")
 
+-- Full-width "Снять с продажи" button
+local unlistAllBtn = Instance.new("TextButton", body)
+unlistAllBtn.Position = UDim2.fromOffset(12, 160)
+unlistAllBtn.Size = UDim2.new(1, -24, 0, 27)
+unlistAllBtn.BackgroundColor3 = Color3.fromRGB(43, 24, 29)
+unlistAllBtn.TextColor3 = Color3.fromRGB(252, 165, 165)
+unlistAllBtn.Font = Enum.Font.GothamBold
+unlistAllBtn.TextSize = 10
+unlistAllBtn.Text = "Снять с продажи"
+Instance.new("UICorner", unlistAllBtn).CornerRadius = UDim.new(0, 7)
+local unlistSt = Instance.new("UIStroke", unlistAllBtn)
+unlistSt.Color = Color3.fromRGB(248, 113, 113)
+unlistSt.Thickness = 1
+unlistSt.Transparency = 0.45
+attachHoverTween(unlistAllBtn, function()
+	return S.unlistingAll and Color3.fromRGB(153, 27, 27) or Color3.fromRGB(43, 24, 29)
+end)
+
 -- Compact Status Strip
 local infoPillLbl = Instance.new("TextLabel", body)
-infoPillLbl.Position = UDim2.fromOffset(14, 160)
+infoPillLbl.Position = UDim2.fromOffset(14, 192)
 infoPillLbl.Size = UDim2.new(1, -28, 0, 14)
 infoPillLbl.BackgroundTransparency = 1
 infoPillLbl.Text = "VVX syncing...  •  Trash: 0  •  Queue: 0"
@@ -3834,8 +3981,8 @@ infoPillLbl.TextTruncate = Enum.TextTruncate.AtEnd
 
 -- Clean Terminal Log Panel
 local logFrame = Instance.new("Frame", body)
-logFrame.Position = UDim2.fromOffset(12, 178)
-logFrame.Size = UDim2.new(1, -24, 1, -188)
+logFrame.Position = UDim2.fromOffset(12, 210)
+logFrame.Size = UDim2.new(1, -24, 1, -220)
 logFrame.BackgroundColor3 = C_TERM
 logFrame.BorderSizePixel = 0
 Instance.new("UICorner", logFrame).CornerRadius = UDim.new(0, 9)
@@ -3879,7 +4026,7 @@ local function colorForLogLine(txt: string): Color3
 	if txt:find("[DROP", 1, true) or txt:find("[CD]", 1, true) then return Color3.fromRGB(251, 146, 60) end
 	if txt:find("[COINS]", 1, true) then return Color3.fromRGB(250, 204, 21) end
 	if txt:find("[HOP]", 1, true) then return Color3.fromRGB(192, 132, 252) end
-	if txt:find("[SKIP]", 1, true) or txt:find("[FAIL]", 1, true) then return Color3.fromRGB(248, 113, 113) end
+	if txt:find("[SKIP]", 1, true) or txt:find("[FAIL]", 1, true) or txt:find("[UNLIST]", 1, true) then return Color3.fromRGB(248, 113, 113) end
 	if txt:find("[DONE]", 1, true) then return Color3.fromRGB(52, 211, 153) end
 	return Color3.fromRGB(185, 195, 208)
 end
@@ -3951,6 +4098,10 @@ end)
 
 hopNowBtn.MouseButton1Click:Connect(function()
 	task.spawn(hopToLargerServer, true)
+end)
+
+unlistAllBtn.MouseButton1Click:Connect(function()
+	task.spawn(unlistAllUnitsFromBooth)
 end)
 
 syncVvxBtn.MouseButton1Click:Connect(function()
@@ -4037,6 +4188,11 @@ updateUI = function(skipStatsRefresh: boolean?)
 	startBtn.Text = S.running and "■  Stop Seller" or "▶  Start Seller"
 	startBtn.BackgroundColor3 = S.running and C_RED or C_GREEN
 
+	unlistAllBtn.Text = S.unlistingAll
+		and (S.unlistProgress ~= "" and S.unlistProgress or "Снимаю с продажи...")
+		or "Снять с продажи"
+	unlistAllBtn.BackgroundColor3 = S.unlistingAll and Color3.fromRGB(153, 27, 27) or Color3.fromRGB(43, 24, 29)
+
 	for i = 1, #logPool do
 		local lineLbl = logPool[i]
 		local txt = S.logs[i]
@@ -4096,12 +4252,12 @@ task.spawn(function()
 				local near = detectPlayerAtBooth()
 				local changed = (near ~= S.atBooth)
 				S.atBooth = near
-				if near and CONFIG.AutoTriggerAtBooth and not S.boothTriggeredThisVisit and not S.running then
+				if near and CONFIG.AutoTriggerAtBooth and not S.boothTriggeredThisVisit and not S.running and not S.unlistingAll then
 					S.boothTriggeredThisVisit = true
 					logMsg("Booth UI opened -> starting audit & quick-sell!")
 					S.running = true
 					task.spawn(runAutoSellerLoop, true)
-				elseif near and not S.running and not S.repricingBusy
+				elseif near and not S.running and not S.repricingBusy and not S.unlistingAll
 					and (os.clock() - (S.lastRepriceCheckAt or 0) >= 5.0) then
 					S.lastRepriceCheckAt = os.clock()
 					local mpNow = findMarketplaceGui()
