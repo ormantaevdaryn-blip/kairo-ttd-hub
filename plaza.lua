@@ -39,7 +39,8 @@ local CONFIG = {
 	BoothDetectRadius = 16,      -- дистанция подхода к стойке в стадах
 	MinPrice = 10,               -- минимум Gems за лот при выставлении (если lowest маленький, например 200)
 	MaxSlots = 15,               -- максимум слотов (в интерфейсе учитывается реальный счётчик X/10 или X/15)
-	DelayBetweenLists = 0.08,    -- быстрая пауза между лотами (сек)
+	DelayBetweenLists = 0.12,    -- пауза при пропуске (сек)
+	PostListCooldown = 2.2,      -- авто-пауза КД после успешного выставления (сек, автоподстройка при КД)
 	LoopInterval = 4.0,          -- пауза цикла проверки новых юнитов / продаж
 	AutoUndercutStale = true,    -- авто-снижение цены, если лот долго не берут
 	StaleRepriceSec = 90,        -- через сколько секунд без покупки снижать цену
@@ -659,6 +660,7 @@ local S = {
 	cachedMpRoot = nil :: GuiObject?,
 	cachedSlotLabel = nil :: TextLabel?,
 	skipCardRefs = {} :: { [Instance]: string },
+	lastCardsSnapshot = {} :: { [string]: { count: number, usedIdx: number } },
 	busyListing = false,
 	lastStatsRefreshAt = 0,
 	lastRepriceCheckAt = 0,
@@ -1518,55 +1520,85 @@ local function findListingConfirmModal(): (GuiObject?, GuiObject?, GuiObject?, n
 	return nil, nil, nil, nil
 end
 
-local function findOkayPopup(): (GuiObject?, GuiObject?, string?)
-	local function scan(gui: ScreenGui): (GuiObject?, GuiObject?, string?)
-		if not gui or not gui.Parent or not gui.Enabled then return nil, nil, nil end
-		for _, root in ipairs(getPopupScanRoots(gui)) do
-			local okBtn: GuiObject? = nil
-			local msgText: string? = nil
-			for _, d in ipairs(root:GetDescendants()) do
-				if (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Visible then
-					local raw = d.Text
-					if type(raw) == "string" and #raw >= 2 and #raw <= 80 then
-						local clean = stripRichText(raw)
-						local low = clean:lower()
-						if (low == "okay!" or low == "okay" or low == "ok") and isActuallyVisible(d) then
-							okBtn = d :: GuiObject
-						elseif (low:find("already listed", 1, true) or low:find("hey!", 1, true)) and isActuallyVisible(d) then
+local function findOkayPopup(): (GuiObject?, GuiObject?, string?, string?)
+	local function classifyMsg(low: string): string
+		if low:find("cooldown", 1, true) or low:find("slow down", 1, true)
+			or low:find("try again", 1, true) or low:find("moment", 1, true)
+			or low:find("please wait", 1, true) or low:find("wait ", 1, true)
+			or low:find("too fast", 1, true) or low:find("seconds", 1, true) then
+			return "cooldown"
+		end
+		if low:find("already", 1, true) or low:find("listed", 1, true) or low:find("on sale", 1, true) then
+			return "already_listed"
+		end
+		return "other"
+	end
+
+	local function scanRoot(root: Instance, stopAt: Instance): (GuiObject?, GuiObject?, string?, string?)
+		local okBtn: GuiObject? = nil
+		local msgText: string? = nil
+		local bestKind = "other"
+		for _, d in ipairs(root:GetDescendants()) do
+			if (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Visible then
+				local raw = d.Text
+				if type(raw) == "string" and #raw >= 2 and #raw <= 140 then
+					local clean = stripRichText(raw)
+					local low = clean:lower()
+					if (low == "okay!" or low == "okay" or low == "ok" or low == "got it") and isActuallyVisible(d) then
+						okBtn = d :: GuiObject
+					elseif #clean >= 4 and isActuallyVisible(d) then
+						local k = classifyMsg(low)
+						if k ~= "other" or low:find("hey!", 1, true) or low:find("error", 1, true)
+							or low:find("oops", 1, true) or low:find("sorry", 1, true)
+							or low:find("can't", 1, true) or low:find("cannot", 1, true) then
+							msgText = clean
+							bestKind = k
+						elseif not msgText and low ~= "confirm" and low ~= "cancel" and low ~= "sell unit" then
 							msgText = clean
 						end
 					end
 				end
 			end
-			if okBtn and msgText then
-				local p: Instance? = okBtn.Parent
-				while p and p ~= gui do
-					if p:IsA("GuiObject") and p.AbsoluteSize.X > 180 and p.AbsoluteSize.Y > 120 then
-						return p :: GuiObject, okBtn, msgText
-					end
-					p = p.Parent
+		end
+		if okBtn and msgText then
+			local p: Instance? = okBtn.Parent
+			while p and p ~= stopAt do
+				if p:IsA("GuiObject") and p.AbsoluteSize.X > 150 and p.AbsoluteSize.Y > 85 and msgText then
+					return p :: GuiObject, okBtn, msgText, bestKind
 				end
+				p = p.Parent
+			end
+			if okBtn:IsA("GuiObject") then
+				return okBtn :: GuiObject, okBtn, msgText, bestKind
 			end
 		end
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	end
 
 	local cached = S.cachedMpGui
 	if cached and cached.Parent == PlayerGui and cached.Enabled then
-		local p, b, m = scan(cached)
-		if p then return p, b, m end
+		for _, root in ipairs(getPopupScanRoots(cached)) do
+			local p, b, m, k = scanRoot(root, cached)
+			if p then return p, b, m, k end
+		end
 	end
-	return nil, nil, nil
+	for _, gui in ipairs(PlayerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Name ~= GUI_NAME and gui ~= cached and gui.Enabled then
+			local p, b, m, k = scanRoot(gui, gui)
+			if p then return p, b, m, k end
+		end
+	end
+	return nil, nil, nil, nil
 end
 
-local function dismissOkayPopupIfAny(): string?
-	local p, b, msg = findOkayPopup()
+local function dismissOkayPopupIfAny(): (string?, string?)
+	local p, b, msg, kind = findOkayPopup()
 	if p and b then
 		clickGuiObj(b, function() return findOkayPopup() == nil end, true, true)
-		task.wait(0.06)
-		return msg
+		task.wait(0.08)
+		return msg, kind
 	end
-	return nil
+	return nil, nil
 end
 
 local function findSellUnitModal(): (GuiObject?, TextBox?, GuiObject?, GuiObject?, number?, string?)
@@ -1978,14 +2010,39 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		return false, "Card not visible in Your Units (" .. tostring(unit.name) .. ")"
 	end
 
-	-- Always scan from card #1 (game may hide/shift listed copy #1 so copy #2 becomes card #1!)
-	-- Cards that already returned "Already listed" or opened a wrong unit are skipped via S.skipCardRefs + red-X check
+	-- Smart duplicate-copy index selection:
+	-- If we just listed a copy of this same unit and the game kept the listed card in place (#cards unchanged),
+	-- start at the next index first so we don't keep clicking copy #1; otherwise start from #1.
 	local maxIdx = math.min(#cards, 30)
-	for cardIdx = 1, maxIdx do
+	local snap = S.lastCardsSnapshot[unit.name]
+	local preferredStart = 1
+	if snap and #cards == snap.count and snap.usedIdx >= 1 and snap.usedIdx < maxIdx then
+		preferredStart = snap.usedIdx + 1
+	end
+	local tryOrder = {}
+	for i = preferredStart, maxIdx do table.insert(tryOrder, i) end
+	for i = 1, preferredStart - 1 do table.insert(tryOrder, i) end
+
+	local function handleCooldownWait(msgText: string)
+		CONFIG.PostListCooldown = math.min(4.0, (tonumber(CONFIG.PostListCooldown) or 2.2) + 0.5)
+		logMsg(string.format("[CD] %s -> OK, waiting %.1fs...", tostring(msgText), CONFIG.PostListCooldown))
+		closeAllBlockingModals(0.50)
+		local w = 0
+		while w < CONFIG.PostListCooldown and not RUN.cancelled do
+			task.wait(0.20)
+			w += 0.20
+		end
+	end
+
+	local orderPos = 1
+	local cdRetries = 0
+	while orderPos <= #tryOrder do
 		if RUN.cancelled then break end
+		local cardIdx = tryOrder[orderPos]
 		local card = cards[cardIdx]
 
-		if S.skipCardRefs[card] == unit.name or isCardLockedOrKnownMismatch(card, unit) then
+		if not card or S.skipCardRefs[card] == unit.name or isCardLockedOrKnownMismatch(card, unit) then
+			orderPos += 1
 			continue
 		end
 
@@ -1996,9 +2053,15 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			return findSellUnitModal() ~= nil or findOkayPopup() ~= nil
 		end, false, false)
 
-		local okMsg = dismissOkayPopupIfAny()
+		local okMsg, okKind = dismissOkayPopupIfAny()
 		if okMsg then
+			if okKind == "cooldown" and cdRetries < 3 then
+				cdRetries += 1
+				handleCooldownWait(okMsg)
+				continue -- retry SAME card without advancing
+			end
 			S.skipCardRefs[card] = unit.name
+			orderPos += 1
 			continue
 		end
 
@@ -2019,6 +2082,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 					clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end, true, true)
 				end
 				closeAllBlockingModals(0.45)
+				orderPos += 1
 				continue
 			end
 		end
@@ -2069,9 +2133,15 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		local okPut = clickGuiObj(putBtn, function()
 			return findSellUnitModal() == nil or findListingConfirmModal() ~= nil or findOkayPopup() ~= nil
 		end, true, true)
-		local putOkMsg = dismissOkayPopupIfAny()
+		local putOkMsg, putOkKind = dismissOkayPopupIfAny()
 		if putOkMsg then
+			if putOkKind == "cooldown" and cdRetries < 3 then
+				cdRetries += 1
+				handleCooldownWait(putOkMsg)
+				continue
+			end
 			S.skipCardRefs[card] = unit.name
+			orderPos += 1
 			continue
 		end
 
@@ -2094,9 +2164,15 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			task.wait(0.08)
 		end
 
-		local confOkMsg = dismissOkayPopupIfAny()
+		local confOkMsg, confOkKind = dismissOkayPopupIfAny()
 		if confOkMsg then
+			if confOkKind == "cooldown" and cdRetries < 3 then
+				cdRetries += 1
+				handleCooldownWait(confOkMsg)
+				continue
+			end
 			S.skipCardRefs[card] = unit.name
+			orderPos += 1
 			continue
 		end
 
@@ -2114,17 +2190,23 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 				return false, string.format("Safety Cancel: prompt showed %s gems (wanted %s)", tostring(confGems), formatCompact(targetPrice))
 			end
 			clickGuiObj(confBtn, function() return findListingConfirmModal() == nil or findOkayPopup() ~= nil end, true, true)
-			task.wait(0.09)
+			task.wait(0.10)
 		end
 
-		local afterConfirmMsg = dismissOkayPopupIfAny()
+		local afterConfirmMsg, afterConfirmKind = dismissOkayPopupIfAny()
 		if afterConfirmMsg then
+			if afterConfirmKind == "cooldown" and cdRetries < 3 then
+				cdRetries += 1
+				handleCooldownWait(afterConfirmMsg)
+				continue
+			end
 			S.skipCardRefs[card] = unit.name
+			orderPos += 1
 			continue
 		end
 
 		-- Strictly wait until transaction completes (modals closed AND slot or replica confirmed)
-		local deadline = os.clock() + 1.80
+		local deadline = os.clock() + 2.00
 		local confirmedSlot = false
 		while os.clock() < deadline and not RUN.cancelled do
 			if findOkayPopup() then break end
@@ -2143,9 +2225,15 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			task.wait(0.08)
 		end
 
-		local postMsg = dismissOkayPopupIfAny()
+		local postMsg, postKind = dismissOkayPopupIfAny()
 		if postMsg then
+			if postKind == "cooldown" and cdRetries < 3 then
+				cdRetries += 1
+				handleCooldownWait(postMsg)
+				continue
+			end
 			S.skipCardRefs[card] = unit.name
+			orderPos += 1
 			continue
 		end
 
@@ -2154,6 +2242,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			S.priceOverrideByUid[unit.uid] = nil
 		end
 		S.skipCardRefs[card] = unit.name
+		S.lastCardsSnapshot[unit.name] = { count = #cards, usedIdx = cardIdx }
 
 		local lowNote = lowestVal and ("lowest=" .. formatCompact(lowestVal)) or "lowest=N/A"
 		if confirmedSlot then
@@ -2630,6 +2719,7 @@ local function runAutoSellerLoop(singlePassOnly: boolean?)
 					if singlePassOnly and not S.manualRun then break end
 				else
 					S.skipCardRefs = {}
+					S.lastCardsSnapshot = {}
 					local exhaustedNames: { [string]: boolean } = {}
 					local limitSlots = mNow or CONFIG.MaxSlots
 					for _, u in ipairs(sellList) do
@@ -2653,7 +2743,13 @@ local function runAutoSellerLoop(singlePassOnly: boolean?)
 								exhaustedNames[u.name] = true
 							end
 						end
-						task.wait(CONFIG.DelayBetweenLists)
+						local waitSec = ok and (tonumber(CONFIG.PostListCooldown) or 2.2) or (tonumber(CONFIG.DelayBetweenLists) or 0.12)
+						local wt = 0
+						while wt < waitSec and (S.running or singlePassOnly) and not RUN.cancelled do
+							local step = math.min(0.25, waitSec - wt)
+							task.wait(step)
+							wt += step
+						end
 					end
 					-- Clear Search box cleanly once at the end of pass
 					local curGui = findMarketplaceGui()
