@@ -1759,16 +1759,49 @@ local function setBoxText(box: TextBox, val: string, useKeystrokes: boolean?)
 	local prevSel = box.Selectable
 	local prevClear = box.ClearTextOnFocus
 	pcall(function()
+		if GuiService.SelectedObject == box or GuiService.SelectedObject ~= nil then
+			GuiService.SelectedObject = nil
+		end
 		box.Selectable = true
 		box.ClearTextOnFocus = false
 	end)
-	pcall(function() GuiService.SelectedObject = box end)
-	pcall(function() box:CaptureFocus() end)
-	task.wait(0.05)
 
-	if useKeystrokes and VirtualInputManager then
-		local okFoc, isFoc = pcall(function() return box:IsFocused() end)
-		if (not okFoc or not isFoc) and isActuallyVisible(box) then
+	local targetNum = useKeystrokes and tonumber(val) or nil
+	if useKeystrokes and targetNum then
+		-- Atomic TTD GemAmount write: capture focus -> change Text inside focus -> single ReleaseFocus(true) -> verify PlaceholderText == targetNum!
+		pcall(function()
+			box:CaptureFocus()
+		end)
+		task.wait(0.03)
+		pcall(function()
+			box.Text = ""
+			box.Text = val
+		end)
+		task.wait(0.04)
+		if stripRichText(box.Text):gsub("%D+", "") ~= val then
+			pcall(function() box.Text = val end)
+			task.wait(0.03)
+		end
+		pcall(function() box:ReleaseFocus(true) end)
+		task.wait(0.06)
+
+		-- Fallback 1: trigger FocusLost connections directly if ReleaseFocus didn't commit to PlaceholderText
+		local phVal = parseNumberAbbrev(box.PlaceholderText)
+		local txVal = parseNumberAbbrev(box.Text)
+		if phVal ~= targetNum and txVal ~= targetNum then
+			pcall(function() box.Text = val end)
+			task.wait(0.02)
+			local firedFl = fireConnectionsOnSignal(box.FocusLost, true)
+			if not firedFl and type(firesignal) == "function" then
+				pcall(firesignal, box.FocusLost, true)
+			end
+			task.wait(0.06)
+		end
+
+		-- Fallback 2: real mouse tap + keystrokes only if both ReleaseFocus & signal didn't register
+		phVal = parseNumberAbbrev(box.PlaceholderText)
+		txVal = parseNumberAbbrev(box.Text)
+		if phVal ~= targetNum and txVal ~= targetNum and VirtualInputManager and isActuallyVisible(box) then
 			local cx, cy = getCenterScreen(box)
 			if not isPointInOwnHud(cx, cy) then
 				pcall(function()
@@ -1780,76 +1813,81 @@ local function setBoxText(box: TextBox, val: string, useKeystrokes: boolean?)
 				end)
 				pcall(function() box:CaptureFocus() end)
 				task.wait(0.05)
+				box.Text = ""
+				task.wait(0.02)
+				for i = 1, #val do
+					local kc = DIGIT_KEYCODES[val:sub(i, i)]
+					if kc then
+						pcall(function()
+							VirtualInputManager:SendKeyEvent(true, kc, false, game)
+							task.wait(0.015)
+							VirtualInputManager:SendKeyEvent(false, kc, false, game)
+						end)
+					end
+				end
+				task.wait(0.04)
+				if stripRichText(box.Text):gsub("%D+", "") ~= val then
+					box.Text = val
+					task.wait(0.03)
+				end
+				local okF3, isF3 = pcall(function() return box:IsFocused() end)
+				if okF3 and isF3 then
+					pcall(function() box:ReleaseFocus(true) end)
+				else
+					fireConnectionsOnSignal(box.FocusLost, true)
+				end
+				task.wait(0.06)
 			end
 		end
-		box.Text = ""
-		task.wait(0.02)
-		for _ = 1, 2 do
+
+		pcall(function()
+			GuiService.SelectedObject = nil
+			box.Selectable = prevSel
+			box.ClearTextOnFocus = prevClear
+		end)
+		return
+	end
+
+	-- SearchBox mode: focus, clear first, assign text while focused, then nudge so TTD filter signal fires reliably
+	pcall(function() box:CaptureFocus() end)
+	task.wait(0.04)
+	local okFocS, isFocS = pcall(function() return box:IsFocused() end)
+	if (not okFocS or not isFocS) and VirtualInputManager and isActuallyVisible(box) then
+		local cx, cy = getCenterScreen(box)
+		if not isPointInOwnHud(cx, cy) then
 			pcall(function()
+				VirtualInputManager:SendMouseMoveEvent(cx, cy, game)
+				task.wait(0.02)
+				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+				task.wait(0.03)
+				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+			end)
+			pcall(function() box:CaptureFocus() end)
+			task.wait(0.04)
+		end
+	end
+	box.Text = ""
+	task.wait(0.02)
+	box.Text = val
+	task.wait(0.04)
+	if VirtualInputManager then
+		local okFS, nowFS = pcall(function() return box:IsFocused() end)
+		if okFS and nowFS then
+			pcall(function()
+				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+				task.wait(0.01)
+				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+				task.wait(0.01)
 				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Backspace, false, game)
+				task.wait(0.01)
 				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Backspace, false, game)
 			end)
-		end
-		for i = 1, #val do
-			local ch = val:sub(i, i)
-			local kc = DIGIT_KEYCODES[ch]
-			if kc then
-				pcall(function()
-					VirtualInputManager:SendKeyEvent(true, kc, false, game)
-					task.wait(0.015)
-					VirtualInputManager:SendKeyEvent(false, kc, false, game)
-				end)
-			end
-		end
-		task.wait(0.05)
-	elseif not useKeystrokes then
-		-- SearchBox mode: focus, clear first, assign text while focused, then nudge so TTD filter signal fires reliably
-		local okFocS, isFocS = pcall(function() return box:IsFocused() end)
-		if (not okFocS or not isFocS) and VirtualInputManager and isActuallyVisible(box) then
-			local cx, cy = getCenterScreen(box)
-			if not isPointInOwnHud(cx, cy) then
-				pcall(function()
-					VirtualInputManager:SendMouseMoveEvent(cx, cy, game)
-					task.wait(0.02)
-					VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
-					task.wait(0.03)
-					VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
-				end)
-				pcall(function() box:CaptureFocus() end)
-				task.wait(0.04)
-			end
-		end
-		box.Text = ""
-		task.wait(0.02)
-		box.Text = val
-		task.wait(0.04)
-		if VirtualInputManager then
-			local okFS, nowFS = pcall(function() return box:IsFocused() end)
-			if okFS and nowFS then
-				pcall(function()
-					VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-					task.wait(0.01)
-					VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
-					task.wait(0.01)
-					VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Backspace, false, game)
-					task.wait(0.01)
-					VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Backspace, false, game)
-				end)
-				task.wait(0.03)
-				if stripRichText(box.Text) ~= val then
-					box.Text = val
-				end
+			task.wait(0.03)
+			if stripRichText(box.Text) ~= val then
+				box.Text = val
 			end
 		end
 	end
-
-	local curDigits = stripRichText(box.Text):gsub("%D+", "")
-	if (useKeystrokes and curDigits ~= val) or (not useKeystrokes and stripRichText(box.Text) ~= val) then
-		box.Text = val
-		task.wait(0.04)
-	end
-
-	-- Fire FocusLost at most ONCE while box.Text still holds `val` (TTD clears Text -> PlaceholderText on FocusLost; firing twice with "" resets price to 0!)
 	local okFoc2, isFoc2 = pcall(function() return box:IsFocused() end)
 	if okFoc2 and isFoc2 then
 		pcall(function() box:ReleaseFocus(true) end)
@@ -1857,12 +1895,9 @@ local function setBoxText(box: TextBox, val: string, useKeystrokes: boolean?)
 	elseif type(firesignal) == "function" and stripRichText(box.Text) ~= "" then
 		pcall(firesignal, box.FocusLost, true)
 		task.wait(0.05)
-	else
-		pcall(function() box:ReleaseFocus(true) end)
-		task.wait(0.05)
 	end
 	pcall(function()
-		if GuiService.SelectedObject == box then GuiService.SelectedObject = nil end
+		GuiService.SelectedObject = nil
 		box.Selectable = prevSel
 		box.ClearTextOnFocus = prevClear
 	end)
@@ -2814,7 +2849,17 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 
 	local cards = getCardClickTargets(scroller)
 	if #cards == 0 then
-		return false, "Card not visible in Your Units (" .. tostring(unit.name) .. ")"
+		-- Newly returned/loaded inventory after unlist or server join may need brief UI settle + re-search
+		task.wait(0.45)
+		if searchBox and unit.name and unit.name ~= "" then
+			pcall(function() scroller.CanvasPosition = Vector2.new(0, 0) end)
+			setBoxText(searchBox, unit.name)
+			waitForSearchSettle(scroller, "")
+		end
+		cards = getCardClickTargets(scroller)
+		if #cards == 0 then
+			return false, "Card not visible in Your Units (" .. tostring(unit.name) .. ")"
+		end
 	end
 
 	local function cardMatchScore(card: GuiObject): number
@@ -2867,28 +2912,33 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		end)
 	end
 
-	-- Smart duplicate-copy ordering: prefer exact-matched cards first, and avoid repeating copy #1 when #cards stayed identical
-	local maxIdx = math.min(#cards, 30)
-	local snap = S.lastCardsSnapshot[unit.name]
-	local preferredStart = 1
-	if snap and #cards == snap.count and snap.usedIdx >= 1 and snap.usedIdx < maxIdx then
-		preferredStart = snap.usedIdx + 1
+	local orderPos = 1
+	local function buildTryOrder()
+		local maxIdx = math.min(#cards, 30)
+		local snap = S.lastCardsSnapshot[unit.name]
+		local preferredStart = 1
+		if snap and #cards == snap.count and snap.usedIdx >= 1 and snap.usedIdx < maxIdx then
+			preferredStart = snap.usedIdx + 1
+		end
+		local scoredIdx = {}
+		for k = 1, maxIdx do
+			local c = cards[k]
+			local sc = cardMatchScore(c)
+			local relOrder = (k >= preferredStart) and (k - preferredStart) or (maxIdx + k)
+			table.insert(scoredIdx, { idx = k, score = sc, rel = relOrder })
+		end
+		table.sort(scoredIdx, function(a, b)
+			if a.score ~= b.score then return a.score > b.score end
+			return a.rel < b.rel
+		end)
+		local outOrd = {}
+		for _, it in ipairs(scoredIdx) do
+			table.insert(outOrd, it.idx)
+		end
+		return outOrd
 	end
-	local scoredIdx = {}
-	for k = 1, maxIdx do
-		local c = cards[k]
-		local sc = cardMatchScore(c)
-		local relOrder = (k >= preferredStart) and (k - preferredStart) or (maxIdx + k)
-		table.insert(scoredIdx, { idx = k, score = sc, rel = relOrder })
-	end
-	table.sort(scoredIdx, function(a, b)
-		if a.score ~= b.score then return a.score > b.score end
-		return a.rel < b.rel
-	end)
-	local tryOrder = {}
-	for _, it in ipairs(scoredIdx) do
-		table.insert(tryOrder, it.idx)
-	end
+
+	local tryOrder = buildTryOrder()
 
 	local function handleCooldownWait(msgText: string)
 		CONFIG.PostListCooldown = math.min(4.0, (tonumber(CONFIG.PostListCooldown) or 2.2) + 0.5)
@@ -2901,8 +2951,19 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		end
 		reopenMarketplaceBoothIfNeeded()
 		gui = ensureSellUnitsTabOpen() or gui
-		local newSc = findLeftUnitsScrollerAndSearch(gui)
-		if newSc then scroller = newSc; cards = getCardClickTargets(scroller) end
+		local newSc, newSb = findLeftUnitsScrollerAndSearch(gui)
+		if newSc then
+			scroller = newSc
+			pcall(function() scroller.CanvasPosition = Vector2.new(0, 0) end)
+			if newSb and unit.name and unit.name ~= "" then
+				local prevSig = cardsSignature(getCardClickTargets(scroller))
+				setBoxText(newSb, unit.name)
+				waitForSearchSettle(scroller, prevSig)
+			end
+			cards = getCardClickTargets(scroller)
+			tryOrder = buildTryOrder()
+			orderPos = 1
+		end
 	end
 
 	local function refreshAfterAlreadyListedPopup()
@@ -2919,11 +2980,11 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 					waitForSearchSettle(scroller, prevSig)
 				end
 				cards = getCardClickTargets(scroller)
+				tryOrder = buildTryOrder()
 			end
 		end
 	end
 
-	local orderPos = 1
 	local cdRetries = 0
 	local priceRetries = 0
 	while orderPos <= #tryOrder do
@@ -3039,25 +3100,27 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			end
 
 			setBoxText(priceBox, tostring(targetPrice), true)
-			task.wait(0.06)
+			task.wait(0.05)
 			local textNum = parseNumberAbbrev(priceBox.Text)
 			local phNum = parseNumberAbbrev(priceBox.PlaceholderText)
 			if textNum ~= targetPrice and phNum ~= targetPrice then
-				pcall(function() priceBox:CaptureFocus() end)
-				task.wait(0.03)
-				priceBox.Text = tostring(targetPrice)
+				pcall(function()
+					priceBox.Text = tostring(targetPrice)
+					priceBox:CaptureFocus()
+				end)
 				task.wait(0.04)
-				local okF, isF = pcall(function() return priceBox:IsFocused() end)
-				if okF and isF then
-					pcall(function() priceBox:ReleaseFocus(true) end)
-				elseif type(firesignal) == "function" and stripRichText(priceBox.Text) ~= "" then
-					pcall(firesignal, priceBox.FocusLost, true)
-				else
-					pcall(function() priceBox:ReleaseFocus(true) end)
-				end
-				task.wait(0.06)
+				pcall(function() priceBox.Text = tostring(targetPrice) end)
+				pcall(function() priceBox:ReleaseFocus(true) end)
+				task.wait(0.05)
 				textNum = parseNumberAbbrev(priceBox.Text)
 				phNum = parseNumberAbbrev(priceBox.PlaceholderText)
+				if phNum ~= targetPrice and textNum ~= targetPrice then
+					pcall(function() priceBox.Text = tostring(targetPrice) end)
+					fireConnectionsOnSignal(priceBox.FocusLost, true)
+					task.wait(0.05)
+					textNum = parseNumberAbbrev(priceBox.Text)
+					phNum = parseNumberAbbrev(priceBox.PlaceholderText)
+				end
 			end
 
 			if (not textNum or textNum <= 0) and (not phNum or phNum <= 0) then
@@ -3069,6 +3132,14 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 				return false, "Price stayed 0 in Sell For box (" .. activeName .. ")"
 			end
 
+			-- Ensure Sell For box has cleanly released focus before clicking Put on Sale so it never fires empty FocusLost
+			pcall(function()
+				GuiService.SelectedObject = nil
+				local okIsF, isFNow = pcall(function() return priceBox:IsFocused() end)
+				if okIsF and isFNow then
+					priceBox:ReleaseFocus(false)
+				end
+			end)
 			local okPut = clickGuiObj(putBtn, function()
 				return findSellUnitModal(unit.name) == nil or findListingConfirmModal() ~= nil or findOkayPopup() ~= nil
 			end, true, true)
@@ -4649,6 +4720,26 @@ runAutoSellerLoop = function(singlePassOnly: boolean?)
 						if S.listedCount >= limitSlots then break end
 
 						local ok, info = executeListUnit(u)
+						if not ok and not RUN.cancelled and (S.running or singlePassOnly)
+							and not info:find("Booth full", 1, true)
+							and not info:find("Open the Booth", 1, true)
+							and not info:find("Skipped cheap unit", 1, true) then
+							-- Recover transient post-unlist/post-join UI settle miss before ever skipping an expensive unit
+							logMsg(string.format("[RETRY] %s (%s) -> повтор...", tostring(u.name), tostring(info)))
+							S.skipCardRefs = {}
+							dismissOkayPopupIfAny()
+							closeAllBlockingModals(0.35)
+							task.wait(0.55)
+							gui = ensureSellUnitsTabOpen() or reopenMarketplaceBoothIfNeeded() or gui
+							if gui then
+								local _, sbReset = findLeftUnitsScrollerAndSearch(gui)
+								if sbReset and stripRichText(sbReset.Text) ~= "" then
+									setBoxText(sbReset, "")
+									task.wait(0.15)
+								end
+								ok, info = executeListUnit(u)
+							end
+						end
 						logMsg(string.format("%s %s%s%s -> %s",
 							ok and "[LISTED]" or "[SKIP]",
 							u.name, u.shiny and " ★" or "", u.duped and " [DUPED]" or "", info))
