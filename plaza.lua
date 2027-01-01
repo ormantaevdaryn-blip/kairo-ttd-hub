@@ -678,6 +678,7 @@ local S = {
 	cachedSlotLabel = nil :: TextLabel?,
 	skipCardRefs = {} :: { [Instance]: string },
 	cardKnownName = {} :: { [Instance]: string },
+	uidInfoByUid = {} :: { [any]: { itemId: string, name: string, shiny: boolean, duped: boolean } },
 	lastCardsSnapshot = {} :: { [string]: { count: number, usedIdx: number } },
 	liveVvxByNorm = {} :: { [string]: { name: string, category: string, v: number, dv: number, sv: number, dsv: number } },
 	vvxCount = 0,
@@ -887,69 +888,110 @@ local function refreshCurrencyStats()
 	local now = os.clock()
 	local activeUids: { [any]: boolean } = {}
 	local selling = type(data.MarketplaceUnitsSelling) == "table" and data.MarketplaceUnitsSelling or {}
-	for grpKey, grp in pairs(selling) do
-		if type(grp) == "table" then
-			for slotKey, slot in pairs(grp) do
-				if type(slot) == "table" and (slot.UID ~= nil or slot[2] ~= nil) then
-					local itemType = tostring(slot[1] or slot.ItemType or "Troops")
-					local uid = slot[2] or slot.UID
-					local price = tonumber(slot[3] or slot.Price) or 0
-					local order = (tonumber(grpKey) or 0) * 100 + (tonumber(slotKey) or 0)
-					count += 1
-					valSum += price
-					if uid ~= nil then
-						activeUids[uid] = true
-						local existing = S.listingMeta[uid]
-						if not existing then
-							local hist = S.repriceHistory[uid]
-							local itemId, dispName = "", tostring(uid)
-							local isShiny, isDuped = false, false
-							if S.inventory and type(S.inventory.GetCopyData) == "function" then
-								local okC, cd1, cd2, itemInfo = pcall(S.inventory.GetCopyData, uid, itemType)
-								if okC then
-									if type(itemInfo) == "table" and itemInfo.ItemId then
-										itemId = tostring(itemInfo.ItemId)
-										local pi = PRICES[itemId]
-										dispName = (pi and pi.n) or itemId
-										if type(S.inventory.GetItemConfig) == "function" then
-											local okCfg, cfg = pcall(S.inventory.GetItemConfig, itemType, itemId)
-											if okCfg and type(cfg) == "table" and type(cfg.DisplayName) == "string" and cfg.DisplayName ~= "" then
-												dispName = cfg.DisplayName
-											end
-										end
-									end
-									local cdKeys = type(S.inventory.CopyDataKeys) == "table" and S.inventory.CopyDataKeys or {}
-									local kS = cdKeys.Shiney or cdKeys.Shiny or "SH"
-									local kD = cdKeys.Duped or "DP"
-									for _, tbl in ipairs({ cd1, cd2 }) do
-										if type(tbl) == "table" then
-											if tbl[kS] == true or tbl.SH == true or tbl.Shiny == true then isShiny = true end
-											if tbl[kD] == true or tbl.DP == true or tbl.Duped == true then isDuped = true end
-										end
-									end
-								end
-							end
-							S.listingMeta[uid] = {
-								uid = uid,
-								itemType = itemType,
-								itemId = itemId,
-								name = dispName,
-								shiny = isShiny,
-								duped = isDuped,
-								curPrice = price,
-								startPrice = hist and hist.startPrice or price,
-								listedAt = now,
-								drops = hist and hist.drops or 0,
-								order = order,
-							}
-						else
-							existing.order = order
-							if math.abs(existing.curPrice - price) >= 1 then
-								existing.curPrice = price
-								existing.listedAt = now
-							end
+
+	local function ingestSellingSlot(order: number, slot: any)
+		if type(slot) ~= "table" or (slot.UID == nil and slot[2] == nil) then return end
+		local itemType = tostring(slot[1] or slot.ItemType or "Troops")
+		local uid = slot[2] or slot.UID
+		local price = tonumber(slot[3] or slot.Price) or 0
+		count += 1
+		valSum += price
+		if uid == nil then return end
+		activeUids[uid] = true
+
+		local cachedInfo = S.uidInfoByUid[uid]
+		local existing = S.listingMeta[uid]
+		if existing then
+			existing.order = order
+			if (existing.itemId == "" or existing.name == tostring(uid)) and cachedInfo and cachedInfo.name ~= "" then
+				existing.itemId = cachedInfo.itemId
+				existing.name = cachedInfo.name
+				existing.shiny = cachedInfo.shiny
+				existing.duped = cachedInfo.duped
+			end
+			if math.abs(existing.curPrice - price) >= 1 then
+				existing.curPrice = price
+				existing.listedAt = now
+			end
+			return
+		end
+
+		local hist = S.repriceHistory[uid]
+		local itemId, dispName = "", tostring(uid)
+		local isShiny, isDuped = false, false
+
+		if S.inventory and type(S.inventory.GetCopyData) == "function" then
+			local okC, cd1, cd2, itemInfo = pcall(S.inventory.GetCopyData, uid, itemType)
+			if okC then
+				if type(itemInfo) == "table" and itemInfo.ItemId then
+					itemId = tostring(itemInfo.ItemId)
+				elseif type(cd2) == "table" and cd2.ItemId then
+					itemId = tostring(cd2.ItemId)
+				elseif type(cd1) == "table" and cd1.ItemId then
+					itemId = tostring(cd1.ItemId)
+				end
+				if itemId ~= "" then
+					local pi = PRICES[itemId]
+					dispName = (pi and pi.n) or itemId
+					if type(S.inventory.GetItemConfig) == "function" then
+						local okCfg, cfg = pcall(S.inventory.GetItemConfig, itemType, itemId)
+						if okCfg and type(cfg) == "table" and type(cfg.DisplayName) == "string" and cfg.DisplayName ~= "" then
+							dispName = cfg.DisplayName
 						end
 					end
+				end
+				local cdKeys = type(S.inventory.CopyDataKeys) == "table" and S.inventory.CopyDataKeys or {}
+				local kS = cdKeys.Shiney or cdKeys.Shiny or "SH"
+				local kD = cdKeys.Duped or "DP"
+				for _, tbl in ipairs({ cd1, cd2 }) do
+					if type(tbl) == "table" then
+						if tbl[kS] == true or tbl.SH == true or tbl.Shiny == true then isShiny = true end
+						if tbl[kD] == true or tbl.DP == true or tbl.Duped == true then isDuped = true end
+					end
+				end
+			end
+		end
+
+		-- Fallback 1: check inline fields on slot table itself
+		if itemId == "" then
+			local rawId = slot.ItemId or slot.Id or (type(slot[4]) == "string" and slot[4])
+			if type(rawId) == "string" and rawId ~= "" then
+				itemId = rawId
+				local pi = PRICES[itemId]
+				dispName = (pi and pi.n) or itemId
+			end
+		end
+
+		-- Fallback 2: restore cached info captured before listing
+		if (itemId == "" or dispName == tostring(uid)) and cachedInfo then
+			if itemId == "" then itemId = cachedInfo.itemId end
+			if cachedInfo.name ~= "" then dispName = cachedInfo.name end
+			isShiny = isShiny or cachedInfo.shiny
+			isDuped = isDuped or cachedInfo.duped
+		end
+
+		S.listingMeta[uid] = {
+			uid = uid,
+			itemType = itemType,
+			itemId = itemId,
+			name = dispName,
+			shiny = isShiny,
+			duped = isDuped,
+			curPrice = price,
+			startPrice = hist and hist.startPrice or price,
+			listedAt = now,
+			drops = hist and hist.drops or 0,
+			order = order,
+		}
+	end
+
+	for grpKey, grp in pairs(selling) do
+		if type(grp) == "table" then
+			if grp.UID ~= nil or grp[2] ~= nil then
+				ingestSellingSlot(tonumber(grpKey) or 0, grp)
+			else
+				for slotKey, slot in pairs(grp) do
+					ingestSellingSlot((tonumber(grpKey) or 0) * 100 + (tonumber(slotKey) or 0), slot)
 				end
 			end
 		end
@@ -969,10 +1011,15 @@ local function getListedUidSet(data: any): { [any]: boolean }
 	if type(selling) ~= "table" then return set end
 	for _, grp in pairs(selling) do
 		if type(grp) == "table" then
-			for _, slot in pairs(grp) do
-				if type(slot) == "table" then
-					local uid = slot[2] or slot.UID
-					if uid ~= nil then set[uid] = true end
+			if grp.UID ~= nil or grp[2] ~= nil then
+				local uid = grp[2] or grp.UID
+				if uid ~= nil then set[uid] = true end
+			else
+				for _, slot in pairs(grp) do
+					if type(slot) == "table" then
+						local uid = slot[2] or slot.UID
+						if uid ~= nil then set[uid] = true end
+					end
 				end
 			end
 		end
@@ -1340,6 +1387,12 @@ local function auditInventory(): ({ any }, { any })
 							end
 						end
 						local price, marketBase, src = computeListingPrice(itemId, rarity, shiny, duped, name)
+						S.uidInfoByUid[uid] = {
+							itemId = itemId,
+							name = name,
+							shiny = shiny,
+							duped = duped,
+						}
 						local entry = {
 							uid = uid,
 							category = cat,
@@ -3496,6 +3549,7 @@ end
 local function findBuyUnitsTabAndSearch(gui: ScreenGui): (GuiObject?, TextBox?, ScrollingFrame?)
 	local buyBtn: GuiObject? = nil
 	local searchBox: TextBox? = nil
+	local fallbackBox: TextBox? = nil
 	local scroller: ScrollingFrame? = nil
 	local scanRoot = getMarketplaceRoot(gui)
 	local bestArea = 0
@@ -3512,16 +3566,18 @@ local function findBuyUnitsTabAndSearch(gui: ScreenGui): (GuiObject?, TextBox?, 
 			local nm = d.Name:lower()
 			if ph:find("search", 1, true) or nm:find("search", 1, true) then
 				searchBox = d
+			elseif not fallbackBox and d.AbsoluteSize.X >= 80 then
+				fallbackBox = d
 			end
 		elseif d:IsA("ScrollingFrame") and d.Visible and isActuallyVisible(d) then
 			local area = d.AbsoluteSize.X * d.AbsoluteSize.Y
-			if area > bestArea and not hasUnsafeRobuxOrLockText(d) then
+			if area > bestArea then
 				bestArea = area
 				scroller = d
 			end
 		end
 	end
-	return buyBtn, searchBox, scroller
+	return buyBtn, searchBox or fallbackBox, scroller
 end
 
 local function scanBuyUnitsServerPrices(gui: ScreenGui, forceScan: boolean?): number
@@ -3529,33 +3585,37 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui, forceScan: boolean?): nu
 	if not forceScan and os.clock() - (S.lastServerScanAt or 0) < (tonumber(CONFIG.ServerScanIntervalSec) or 20) then
 		return 0
 	end
-	local queries: { [string]: { name: string, shiny: boolean, duped: boolean, ourMinPrice: number, ourCounts: { [number]: number } } } = {}
+	local queries: { [string]: { name: string, shiny: boolean, duped: boolean, ourMinPrice: number, ourCounts: { [number]: number }, totalOwn: number } } = {}
 	local qCount = 0
 	for _, meta in pairs(S.listingMeta) do
-		if meta.name and meta.name ~= "" and (meta.curPrice or 0) > 0 then
+		if meta.name and meta.name ~= "" and (meta.curPrice or 0) > 0 and meta.name ~= tostring(meta.uid) then
 			local k = serverPriceKey(meta.name, meta.shiny, meta.duped)
 			local q = queries[k]
 			if not q then
-				q = { name = meta.name, shiny = meta.shiny, duped = meta.duped, ourMinPrice = meta.curPrice, ourCounts = {} }
+				q = { name = meta.name, shiny = meta.shiny, duped = meta.duped, ourMinPrice = meta.curPrice, ourCounts = {}, totalOwn = 0 }
 				queries[k] = q
 				qCount += 1
 			elseif meta.curPrice < q.ourMinPrice then
 				q.ourMinPrice = meta.curPrice
 			end
+			q.totalOwn += 1
 			q.ourCounts[meta.curPrice] = (q.ourCounts[meta.curPrice] or 0) + 1
 		end
 	end
-	if qCount == 0 then return 0 end
+	if qCount == 0 then
+		if forceScan then logMsg("[5M] Нет распознанных лотов для проверки") end
+		return 0
+	end
 	S.lastServerScanAt = os.clock()
 
 	local buyBtn = findBuyUnitsTabAndSearch(gui)
-	if not buyBtn then return 0 end
-
-	clickGuiObj(buyBtn, function()
-		local _, _, fs = findMarketplaceGui()
-		return fs == nil
-	end)
-	task.wait(0.22)
+	if buyBtn then
+		clickGuiObj(buyBtn, function()
+			local _, _, fs = findMarketplaceGui()
+			return fs == nil
+		end, true, true)
+		task.wait(0.32)
+	end
 
 	local myNameLow = LocalPlayer.Name:lower()
 	local myDispLow = (LocalPlayer.DisplayName or ""):lower()
@@ -3563,7 +3623,7 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui, forceScan: boolean?): nu
 
 	local curGui = findMarketplaceGui() or gui
 	local _, searchBox, scroller = findBuyUnitsTabAndSearch(curGui)
-	if searchBox and scroller then
+	if scroller then
 		for k, q in pairs(queries) do
 			if RUN.cancelled or not findMarketplaceGui() then break end
 			local rec = S.recentOwnSubmitted[k]
@@ -3571,8 +3631,11 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui, forceScan: boolean?): nu
 				if rec.price < q.ourMinPrice then q.ourMinPrice = rec.price end
 				if not q.ourCounts[rec.price] then q.ourCounts[rec.price] = 1 end
 			end
-			setBoxText(searchBox, q.name)
-			task.wait(0.30)
+			pcall(function() scroller.CanvasPosition = Vector2.new(0, 0) end)
+			if searchBox then
+				setBoxText(searchBox, q.name)
+				task.wait(0.45)
+			end
 
 			local minSrv: number? = nil
 			local seenByPrice: { [number]: number } = {}
@@ -3580,13 +3643,25 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui, forceScan: boolean?): nu
 			local hasCompAtOwn = false
 			local wantNorm = normUnitName(q.name)
 			local siteTarget = computeListingPrice("", "", q.shiny, q.duped, q.name)
+			local matchedCards: { [Instance]: boolean } = {}
+			local function hasMatchedAnc(inst: Instance): boolean
+				local p = inst.Parent
+				while p and p ~= scroller do
+					if matchedCards[p] then return true end
+					p = p.Parent
+				end
+				return false
+			end
+
 			for _, card in ipairs(scroller:GetDescendants()) do
-				if (card:IsA("Frame") or card:IsA("GuiButton")) and isActuallyVisible(card) then
+				if (card:IsA("Frame") or card:IsA("GuiButton")) and isActuallyVisible(card) and not hasMatchedAnc(card) then
 					local sx, sy = card.AbsoluteSize.X, card.AbsoluteSize.Y
-					if sx >= 50 and sx <= 460 and sy >= 45 and sy <= 260 and not hasUnsafeRobuxOrLockText(card) then
+					if sx >= 45 and sx <= 580 and sy >= 45 and sy <= 580 then
 						local isOwnCard = false
 						local cardShiny, cardDuped = false, false
 						local matchesName = false
+						local hasBuyOrSeeMore = false
+						local stockCount = 0
 						local cardPrice = 0
 
 						for _, sub in ipairs(card:GetDescendants()) do
@@ -3600,16 +3675,30 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui, forceScan: boolean?): nu
 									sawAnyOwnerLabel = true
 									break
 								end
+								if low == "buy" or low == "see more" then hasBuyOrSeeMore = true end
+								if low:find("robux", 1, true) or low:find("r$", 1, true) then
+									cardPrice = 0
+									matchesName = false
+									break
+								end
+								local stNum = low:match("stock%s*:%s*(%d+)")
+								if stNum then
+									stockCount = math.max(stockCount, tonumber(stNum) or 0)
+								end
 								if low == "duped" or low == "dupe" then cardDuped = true end
 								if low == "shiny" or low:match("^shiny%s+") then cardShiny = true end
 								if normUnitName(txt) == wantNorm then
 									matchesName = true
 								end
 								local isPriceLabel = low:find("gem", 1, true)
-									or (sub.AbsolutePosition.Y >= card.AbsolutePosition.Y + sy * 0.45)
+									or (sub.AbsolutePosition.Y >= card.AbsolutePosition.Y + sy * 0.40)
 								if isPriceLabel and low ~= "n/a"
+									and not low:find("stock", 1, true)
+									and not low:find("see more", 1, true)
+									and not low:find("buy", 1, true)
 									and not low:find("/", 1, true) and not low:find("lv", 1, true) and not low:find("%", 1, true)
 									and not low:find("dps", 1, true) and not low:find("dmg", 1, true)
+									and not low:find("cd", 1, true) and not low:find("range", 1, true)
 									and not low:match("^x%d+") and not low:match("^#%d+") then
 									local p = parseNumberAbbrev(txt)
 									if p and p >= (tonumber(CONFIG.MinPrice) or 10) then
@@ -3622,13 +3711,21 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui, forceScan: boolean?): nu
 						end
 
 						if not isOwnCard and matchesName and cardPrice > 0 and cardShiny == q.shiny and cardDuped == q.duped then
+							matchedCards[card] = true
 							local isBait, updTarget = verifySuspiciousServerPrice("", "", q.shiny, q.duped, q.name, siteTarget, cardPrice)
 							if updTarget > 0 then siteTarget = updTarget end
 							if not isBait then
 								seenByPrice[cardPrice] = (seenByPrice[cardPrice] or 0) + 1
-								-- Only treat card as a competitor if strictly below our min price, OR more copies exist at this price than we listed
+								-- Grouped card (Buy + See More + Stock) ALWAYS shows the server's lowest price across all sellers!
+								local isGroupedLowest = hasBuyOrSeeMore or stockCount > 0
 								local ownAtPrice = q.ourCounts[cardPrice] or 0
-								if cardPrice < q.ourMinPrice or (cardPrice > q.ourMinPrice and seenByPrice[cardPrice] > ownAtPrice) then
+								if cardPrice < q.ourMinPrice then
+									if not minSrv or cardPrice < minSrv then
+										minSrv = cardPrice
+									end
+								elseif isGroupedLowest and cardPrice == q.ourMinPrice and stockCount > q.totalOwn then
+									hasCompAtOwn = true
+								elseif cardPrice > q.ourMinPrice and not isGroupedLowest and seenByPrice[cardPrice] > ownAtPrice then
 									if not minSrv or cardPrice < minSrv then
 										minSrv = cardPrice
 									end
@@ -3648,18 +3745,17 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui, forceScan: boolean?): nu
 				S.serverLowestCache[k] = { price = q.ourMinPrice, updatedAt = os.clock(), competitorAtOwn = true }
 				updated += 1
 			else
-				-- Clear stale cache if no competitor strictly undercuts our current minimum
 				S.serverLowestCache[k] = nil
 			end
 		end
-		if stripRichText(searchBox.Text) ~= "" then
+		if searchBox and stripRichText(searchBox.Text) ~= "" then
 			setBoxText(searchBox, "")
 		end
 	end
 
 	-- Return cleanly back to Sell Units tab
 	ensureSellUnitsTabOpen()
-	task.wait(0.15)
+	task.wait(0.18)
 	return updated
 end
 
