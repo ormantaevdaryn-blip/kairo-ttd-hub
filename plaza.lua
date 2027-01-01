@@ -40,6 +40,9 @@ local CONFIG = {
 	AutoReprice5mEnabled = true, -- каждые 5 минут после выставления парсить сервер и ставить -100 Gems
 	AutoRepriceIntervalSec = 300,-- интервал авто-перепарса сервера (300с = 5 минут)
 	AutoRepriceUndercut = 100,   -- на сколько гемов дешевле выставлять при 5-минутном перепарсе
+	LowDemandEnabled = true,     -- смотреть ликвидность (Demand) на VaultedValuesX
+	LowDemandMax = 1,            -- если ликвидность 1/10 -> снижать цену
+	LowDemandMultiplier = 0.5,   -- в 2 раза меньше цены для юнитов с ликвидностью 1/10
 	CompMinFloorRatio = 0.45,    -- мин. порог цены при конкурентной подрезке под сервер (45% от старта)
 	TrashGemThreshold = 1000,    -- всё дешевле 1000 Gems продаётся за Coins через SellTroops
 	SellTrashForCoins = true,    -- продавать мусор (< 1000 Gems) за Coins перед выставлением
@@ -680,7 +683,7 @@ local S = {
 	cardKnownName = {} :: { [Instance]: string },
 	uidInfoByUid = {} :: { [any]: { itemId: string, name: string, shiny: boolean, duped: boolean } },
 	lastCardsSnapshot = {} :: { [string]: { count: number, usedIdx: number } },
-	liveVvxByNorm = {} :: { [string]: { name: string, category: string, v: number, dv: number, sv: number, dsv: number } },
+	liveVvxByNorm = {} :: { [string]: { name: string, category: string, v: number, dv: number, sv: number, dsv: number, demand: number?, shinyDemand: number? } },
 	vvxCount = 0,
 	vvxDupedCount = 0,
 	vvxSource = "local",
@@ -1108,8 +1111,23 @@ local function extractVvxNumber(rawVal: any): number
 	return 0
 end
 
+local function parseDemandScore(rawVal: any): number?
+	if type(rawVal) == "number" then
+		local n = math.floor(rawVal)
+		return (n >= 1 and n <= 10) and n or nil
+	end
+	if type(rawVal) == "string" then
+		local s = stripRichText(rawVal):lower()
+		if s == "" or s == "n/a" or s == "0" then return nil end
+		local numStr = s:match("^(%d+)%s*/%s*10") or s:match("^(%d+)$")
+		local n = numStr and tonumber(numStr) or nil
+		if n and n >= 1 and n <= 10 then return n end
+	end
+	return nil
+end
+
 local function applyVvxItems(items: { any }, sourceLabel: string): number
-	local map: { [string]: { name: string, category: string, v: number, dv: number, sv: number, dsv: number } } = {}
+	local map: { [string]: { name: string, category: string, v: number, dv: number, sv: number, dsv: number, demand: number?, shinyDemand: number? } } = {}
 	local cnt, dupedCnt = 0, 0
 	for _, it in ipairs(items) do
 		if type(it) == "table" and type(it.name) == "string" and it.name ~= "" then
@@ -1132,6 +1150,9 @@ local function applyVvxItems(items: { any }, sourceLabel: string): number
 			local dv = fields.dupedValue or 0
 			local sv = fields.shinyValue or 0
 			local dsv = fields.shinyDuped or 0
+			local rv = type(it.rawValues) == "table" and it.rawValues or nil
+			local dem = rv and parseDemandScore(rv.demand) or nil
+			local sDem = rv and parseDemandScore(rv.shinyDemand) or nil
 			-- Protect basic/cheap Legendary overrides (Speaker Van / Lifeguard Speakerman) from anomalous website rows if needed
 			local key = normUnitName(it.name)
 			if key ~= "" and (v > 0 or dv > 0 or sv > 0 or dsv > 0) then
@@ -1142,6 +1163,8 @@ local function applyVvxItems(items: { any }, sourceLabel: string): number
 					dv = dv,
 					sv = sv,
 					dsv = dsv,
+					demand = dem,
+					shinyDemand = sDem,
 				}
 				cnt += 1
 				if dv > 0 or dsv > 0 then dupedCnt += 1 end
@@ -1231,7 +1254,7 @@ local function fetchVaultedLivePrices(forceDiscover: boolean?): (boolean, number
 	return false, S.vvxCount
 end
 
-local function computeListingPrice(itemId: string, rarity: string, shiny: boolean, duped: boolean?, unitName: string?): (number, number, string)
+local function computeListingPrice(itemId: string, rarity: string, shiny: boolean, duped: boolean?, unitName: string?): (number, number, string, number?)
 	local cleanLow = stripRichText(unitName or ""):lower():gsub("^shiny%s+", "")
 	local byName = (cleanLow ~= "") and PRICES_BY_LOWER_NAME[cleanLow] or nil
 	local p = PRICES[itemId] or (byName and byName.info or nil)
@@ -1246,6 +1269,7 @@ local function computeListingPrice(itemId: string, rarity: string, shiny: boolea
 	local dv = (live and live.dv or 0)
 	local sv = (live and live.sv > 0 and live.sv) or (p and p.sv or 0)
 	local dsv = (live and live.dsv or 0)
+	local effDemand: number? = live and (shiny and (live.shinyDemand or live.demand) or live.demand) or nil
 
 	local base = 0
 	local source = live and "vvx_live" or (p and "builtin" or "rarity")
@@ -1290,8 +1314,11 @@ local function computeListingPrice(itemId: string, rarity: string, shiny: boolea
 		if shiny then base *= 2 end
 		if duped then base = math.floor(base * 0.45) end
 	end
-	local target = roundNaturalPrice(base * (tonumber(CONFIG.PriceMultiplier) or 0.95), tonumber(CONFIG.MinPrice) or 100)
-	return target, base, source
+	local minP = tonumber(CONFIG.MinPrice) or 100
+	local isLowDem = CONFIG.LowDemandEnabled and effDemand ~= nil and effDemand >= 1 and effDemand <= (tonumber(CONFIG.LowDemandMax) or 1)
+	local effMult = isLowDem and (tonumber(CONFIG.LowDemandMultiplier) or 0.5) or (tonumber(CONFIG.PriceMultiplier) or 0.95)
+	local target = roundNaturalPrice(base * effMult, minP)
+	return target, base, source, effDemand
 end
 
 -- Check suspiciously cheap server price (< 50% of market) directly against live vaultedvaluesx.com
@@ -1390,7 +1417,7 @@ local function auditInventory(): ({ any }, { any })
 								end
 							end
 						end
-						local price, marketBase, src = computeListingPrice(itemId, rarity, shiny, duped, name)
+						local price, marketBase, src, dem = computeListingPrice(itemId, rarity, shiny, duped, name)
 						S.uidInfoByUid[uid] = {
 							itemId = itemId,
 							name = name,
@@ -1407,6 +1434,7 @@ local function auditInventory(): ({ any }, { any })
 							duped = duped,
 							price = price,
 							marketBase = marketBase,
+							demand = dem,
 							source = src,
 						}
 						if marketBase < threshold then
@@ -2640,7 +2668,11 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 	local mult = tonumber(CONFIG.PriceMultiplier) or 0.90
 	local flat = tonumber(CONFIG.UndercutFlat) or 500
 	local minP = tonumber(CONFIG.MinPrice) or 10
-	local marketTarget = math.max(minP, unit.price or minP)
+	local sitePriceNow, _, _, liveDem = computeListingPrice(tostring(unit.itemId or ""), tostring(unit.rarity or ""), unit.shiny == true, unit.duped == true, unit.name)
+	local effDemand = liveDem or unit.demand
+	local isLowDemand = CONFIG.LowDemandEnabled and effDemand ~= nil and effDemand >= 1 and effDemand <= (tonumber(CONFIG.LowDemandMax) or 1)
+	local lowDemMult = tonumber(CONFIG.LowDemandMultiplier) or 0.5
+	local marketTarget = math.max(minP, (sitePriceNow > 0) and sitePriceNow or (unit.price or minP))
 	local cachedComp = getCachedServerLow(unit.name, unit.shiny, unit.duped)
 	local ownMin, _ownCounts = getOwnListingPriceInfo(unit.name, unit.shiny, unit.duped)
 
@@ -2698,23 +2730,31 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 				else
 					chosen = p
 				end
+				if isLowDemand and not ownMin then
+					local halfSrv = math.max(minP, roundNaturalPrice(serverLow * lowDemMult, minP))
+					chosen = math.min(chosen, marketTarget, halfSrv)
+					logMsg(string.format("[1/10] %s: спрос 1/10 -> 50%% = %s Gems", tostring(unit.name), formatCompact(chosen)))
+				end
 			end
 		end
 	elseif ownMin and ownMin > 0 then
 		-- Server lowest temporarily missing/N/A: keep consistent with our existing booth price
 		chosen = unit.duped and math.min(ownMin, marketTarget) or ownMin
 	else
-		-- Unit is NOT listed on this server at all -> fetch fresh price directly from vaultedvaluesx.com & list at site value
+		-- Unit is NOT listed on this server at all -> fetch fresh price directly from vaultedvaluesx.com & list at site value (or 50% if demand 1/10)
 		local nowC = os.clock()
 		if (S.vvxSource ~= "live" or (nowC - (S.lastVvxSyncAt or 0)) > 180) and (nowC - (S.lastSiteFetchNoServerAt or 0)) >= 20 then
 			S.lastSiteFetchNoServerAt = nowC
 			fetchVaultedLivePrices(false)
 		end
-		local _, siteBase, siteSrc = computeListingPrice(tostring(unit.itemId or ""), tostring(unit.rarity or ""), unit.shiny == true, unit.duped == true, unit.name)
+		local _, siteBase, siteSrc, siteDem = computeListingPrice(tostring(unit.itemId or ""), tostring(unit.rarity or ""), unit.shiny == true, unit.duped == true, unit.name)
+		local demNow = siteDem or effDemand
+		local lowDemNow = CONFIG.LowDemandEnabled and demNow ~= nil and demNow >= 1 and demNow <= (tonumber(CONFIG.LowDemandMax) or 1)
 		if siteBase > 0 then
-			chosen = math.max(minP, roundNaturalPrice(siteBase, minP))
-			logMsg(string.format("[VVX] Нет на сервере -> %s: цена с сайта %s Gems (%s)",
-				tostring(unit.name), formatCompact(chosen), tostring(siteSrc)))
+			local multSite = lowDemNow and lowDemMult or 1.0
+			chosen = math.max(minP, roundNaturalPrice(siteBase * multSite, minP))
+			logMsg(string.format("[%s] %s: цена с сайта %s Gems (%s)",
+				lowDemNow and "1/10" or "VVX", tostring(unit.name), formatCompact(chosen), tostring(siteSrc)))
 		end
 	end
 
@@ -3098,7 +3138,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			local rId = matched and matched.id or unit.itemId
 			local rRarity = matched and matched.info.r or unit.rarity
 			local rName = matched and matched.info.n or activeName
-			local modalPrice, modalBase = computeListingPrice(rId, rRarity, realShiny, realDuped, rName)
+			local modalPrice, modalBase, _, modalDem = computeListingPrice(rId, rRarity, realShiny, realDuped, rName)
 			if modalBase > 0 and modalBase < (tonumber(CONFIG.TrashGemThreshold) or 1000) then
 				S.skipCardRefs[card] = unit.name
 				if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal(unit.name) == nil end, true, true) end
@@ -3115,6 +3155,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 				duped = realDuped,
 				price = modalPrice,
 				marketBase = modalBase,
+				demand = modalDem,
 			}
 		end
 
