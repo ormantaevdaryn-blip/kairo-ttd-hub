@@ -37,6 +37,9 @@ local CONFIG = {
 	UndercutFlat = 500,          -- на сколько гемов меньше выставлять от цены на сервере
 	PriceMode = "beat_lowest",   -- "beat_lowest" (подрезать сервер) | "market" (по VaultedValuesX)
 	ServerScanIntervalSec = 20,  -- как часто парсить цены конкурентов во вкладке Buy Units (сек)
+	AutoReprice5mEnabled = true, -- каждые 5 минут после выставления парсить сервер и ставить -100 Gems
+	AutoRepriceIntervalSec = 300,-- интервал авто-перепарса сервера (300с = 5 минут)
+	AutoRepriceUndercut = 100,   -- на сколько гемов дешевле выставлять при 5-минутном перепарсе
 	CompMinFloorRatio = 0.45,    -- мин. порог цены при конкурентной подрезке под сервер (45% от старта)
 	TrashGemThreshold = 1000,    -- всё дешевле 1000 Gems продаётся за Coins через SellTroops
 	SellTrashForCoins = true,    -- продавать мусор (< 1000 Gems) за Coins перед выставлением
@@ -694,8 +697,10 @@ local S = {
 	lastRepriceCheckAt = 0,
 	listingMeta = {} :: { [any]: { uid: any, itemType: string, itemId: string, name: string, shiny: boolean, duped: boolean, curPrice: number, startPrice: number, listedAt: number, drops: number, order: number } },
 	repriceHistory = {} :: { [any]: { startPrice: number, drops: number } },
-	priceOverrideByUid = {} :: { [any]: { price: number, expiresAt: number } },
+	priceOverrideByUid = {} :: { [any]: { price: number, expiresAt: number, exact: boolean? } },
 	repricingBusy = false,
+	nextReprice5mAt = 0,
+	reprice5mRunning = false,
 	lastFullGuiScanAt = 0,
 	antiAfkCount = 0,
 	lastAntiAfkAt = 0,
@@ -734,6 +739,8 @@ local function saveLearnedSpec()
 			autoAtBooth = CONFIG.AutoTriggerAtBooth,
 			autoHop = CONFIG.AutoHopEnabled,
 			antiAfk = CONFIG.AntiAfkEnabled,
+			autoReprice5m = CONFIG.AutoReprice5mEnabled,
+			repriceUndercut = CONFIG.AutoRepriceUndercut,
 		})
 		writefile(CONFIG.SaveFile, data)
 	end)
@@ -756,6 +763,8 @@ local function loadSavedConfig()
 			if type(dec.autoAtBooth) == "boolean" then CONFIG.AutoTriggerAtBooth = dec.autoAtBooth end
 			if type(dec.autoHop) == "boolean" then CONFIG.AutoHopEnabled = dec.autoHop end
 			if type(dec.antiAfk) == "boolean" then CONFIG.AntiAfkEnabled = dec.antiAfk end
+			if type(dec.autoReprice5m) == "boolean" then CONFIG.AutoReprice5mEnabled = dec.autoReprice5m end
+			if tonumber(dec.repriceUndercut) then CONFIG.AutoRepriceUndercut = math.clamp(tonumber(dec.repriceUndercut) :: number, 10, 50000) end
 		end
 	end)
 end
@@ -2597,6 +2606,9 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 
 	local ov = unit and unit.uid and S.priceOverrideByUid[unit.uid] or nil
 	if ov and ov.expiresAt > os.clock() and ov.price > 0 then
+		if ov.exact then
+			return math.max(minP, ov.price)
+		end
 		-- When re-listing cheaper (competitor -500 or stale drop), honor the reduced price
 		return math.max(minP, math.min(chosen, ov.price))
 	end
@@ -3512,9 +3524,9 @@ local function findBuyUnitsTabAndSearch(gui: ScreenGui): (GuiObject?, TextBox?, 
 	return buyBtn, searchBox, scroller
 end
 
-local function scanBuyUnitsServerPrices(gui: ScreenGui): number
+local function scanBuyUnitsServerPrices(gui: ScreenGui, forceScan: boolean?): number
 	if S.busyListing or S.repricingBusy or RUN.cancelled then return 0 end
-	if os.clock() - (S.lastServerScanAt or 0) < (tonumber(CONFIG.ServerScanIntervalSec) or 20) then
+	if not forceScan and os.clock() - (S.lastServerScanAt or 0) < (tonumber(CONFIG.ServerScanIntervalSec) or 20) then
 		return 0
 	end
 	local queries: { [string]: { name: string, shiny: boolean, duped: boolean, ourMinPrice: number, ourCounts: { [number]: number } } } = {}
@@ -3564,6 +3576,8 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 
 			local minSrv: number? = nil
 			local seenByPrice: { [number]: number } = {}
+			local sawAnyOwnerLabel = false
+			local hasCompAtOwn = false
 			local wantNorm = normUnitName(q.name)
 			local siteTarget = computeListingPrice("", "", q.shiny, q.duped, q.name)
 			for _, card in ipairs(scroller:GetDescendants()) do
@@ -3583,6 +3597,7 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 									or (myDispLow ~= "" and myDispLow ~= myNameLow and low:find(myDispLow, 1, true))
 									or low == "you" or low == "your" or low == "your booth" then
 									isOwnCard = true
+									sawAnyOwnerLabel = true
 									break
 								end
 								if low == "duped" or low == "dupe" then cardDuped = true end
@@ -3617,6 +3632,8 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 									if not minSrv or cardPrice < minSrv then
 										minSrv = cardPrice
 									end
+								elseif cardPrice == q.ourMinPrice and (sawAnyOwnerLabel or seenByPrice[cardPrice] > ownAtPrice) then
+									hasCompAtOwn = true
 								end
 							end
 						end
@@ -3627,8 +3644,9 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 			if minSrv and minSrv > 0 and minSrv < q.ourMinPrice then
 				S.serverLowestCache[k] = { price = minSrv, updatedAt = os.clock() }
 				updated += 1
-			elseif (seenByPrice[q.ourMinPrice] or 0) > (q.ourCounts[q.ourMinPrice] or 0) then
+			elseif hasCompAtOwn or (seenByPrice[q.ourMinPrice] or 0) > (q.ourCounts[q.ourMinPrice] or 0) then
 				S.serverLowestCache[k] = { price = q.ourMinPrice, updatedAt = os.clock(), competitorAtOwn = true }
+				updated += 1
 			else
 				-- Clear stale cache if no competitor strictly undercuts our current minimum
 				S.serverLowestCache[k] = nil
@@ -3645,31 +3663,35 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 	return updated
 end
 
-local function repriceStaleListings(gui: ScreenGui): number
-	if S.repricingBusy or RUN.cancelled or CONFIG.PriceMode ~= "beat_lowest" then return 0 end
+local function repriceStaleListings(gui: ScreenGui, stepOverride: number?, forceExact: boolean?): number
+	if S.repricingBusy or RUN.cancelled or (not forceExact and CONFIG.PriceMode ~= "beat_lowest") then return 0 end
 	S.repricingBusy = true
 	local okRun, countDropped = pcall(function()
 		refreshCurrencyStats()
 		local now = os.clock()
 		local compFloorRatio = tonumber(CONFIG.CompMinFloorRatio) or 0.45
-		local flatUndercut = tonumber(CONFIG.UndercutFlat) or 500
+		local flatUndercut = tonumber(stepOverride) or tonumber(CONFIG.UndercutFlat) or 500
 		local hardMin = math.max(tonumber(CONFIG.MinPrice) or 10, tonumber(CONFIG.TrashGemThreshold) or 1000)
 
 		local due = {}
 		for _, meta in pairs(S.listingMeta) do
-			if (now - (meta.listedAt or now)) < 25 then
+			if not forceExact and (now - (meta.listedAt or now)) < 25 then
 				continue
 			end
-			local srvLow = getCachedServerLow(meta.name, meta.shiny, meta.duped)
-			if srvLow and srvLow > 0 and srvLow < meta.curPrice then
+			local key = serverPriceKey(meta.name, meta.shiny, meta.duped)
+			local srvEntry = S.serverLowestCache[key]
+			local srvLow = (srvEntry and (now - srvEntry.updatedAt) <= 95 and srvEntry.price > 0) and srvEntry.price or nil
+			local compAtOwn = (srvEntry and srvEntry.competitorAtOwn == true) or false
+			if srvLow and srvLow > 0 and (srvLow < meta.curPrice or (forceExact and compAtOwn and srvLow <= meta.curPrice)) then
 				local isBait, freshTarget = verifySuspiciousServerPrice(meta.itemId, "", meta.shiny, meta.duped, meta.name, meta.startPrice, srvLow)
 				if isBait then
-					S.serverLowestCache[serverPriceKey(meta.name, meta.shiny, meta.duped)] = nil
+					S.serverLowestCache[key] = nil
 					continue
 				end
 				local compFloor = math.max(hardMin, roundNaturalPrice(math.max(meta.startPrice, freshTarget) * compFloorRatio, hardMin))
-				local stepAmt = (srvLow > (flatUndercut + compFloor)) and flatUndercut or (srvLow > 100 and 50 or 10)
-				local nextP = math.max(compFloor, srvLow - stepAmt)
+				local refLow = math.min(meta.curPrice, srvLow)
+				local stepAmt = (refLow > (flatUndercut + compFloor)) and flatUndercut or (refLow > 100 and 50 or 10)
+				local nextP = math.max(compFloor, refLow - stepAmt)
 				if nextP < meta.curPrice then
 					table.insert(due, {
 						meta = meta,
@@ -3707,7 +3729,8 @@ local function repriceStaleListings(gui: ScreenGui): number
 					}
 					S.priceOverrideByUid[meta.uid] = {
 						price = nextPrice,
-						expiresAt = os.clock() + 180,
+						expiresAt = os.clock() + 300,
+						exact = forceExact == true,
 					}
 					dropped += 1
 					logMsg(string.format("[%s] %s: %s -> %s Gems (relist)",
@@ -3728,6 +3751,47 @@ local function repriceStaleListings(gui: ScreenGui): number
 end
 
 local runAutoSellerLoop: (singlePassOnly: boolean?) -> ()
+
+local function runServerReprice5m(isManual: boolean?)
+	if S.reprice5mRunning or S.busyListing or S.unlistingAll or S.relistingAll or not S.ready or RUN.cancelled then
+		return
+	end
+	S.reprice5mRunning = true
+	local step = tonumber(CONFIG.AutoRepriceUndercut) or 100
+	local interval = tonumber(CONFIG.AutoRepriceIntervalSec) or 300
+	local okRun = pcall(function()
+		refreshCurrencyStats()
+		if next(S.listingMeta) == nil and S.listedCount <= 0 then
+			if isManual then logMsg("[5M] Нет выставленных юнитов") end
+			return
+		end
+		logMsg(string.format("[5M] Парсинг цен сервера (-%d💎)...", step))
+		local mp = findMarketplaceGui()
+		if not mp then
+			mp = reopenMarketplaceBoothIfNeeded()
+		end
+		if not mp then
+			logMsg("[5M] Подойди к стойке или открой Booth UI для перепарса")
+			return
+		end
+		scanBuyUnitsServerPrices(mp, true)
+		mp = findMarketplaceGui() or mp
+		local dropped = repriceStaleListings(mp, step, true)
+		if dropped > 0 then
+			logMsg(string.format("[5M] Перевыставляю %d юн. на %d💎 дешевле сервера", dropped, step))
+			S.running = true
+			runAutoSellerLoop(true)
+		else
+			logMsg(string.format("[5M] Цены актуальны (ниже сервера или нет конкурентов)"))
+		end
+	end)
+	if not okRun then
+		logMsg("[5M] Ошибка цикла перепарса")
+	end
+	S.nextReprice5mAt = os.clock() + interval
+	S.reprice5mRunning = false
+	if updateUI then pcall(updateUI, true) end
+end
 
 local function unlistAllUnitsFromBooth(relistAfter: boolean?)
 	if S.unlistingAll or S.relistingAll then
@@ -4543,6 +4607,9 @@ runAutoSellerLoop = function(singlePassOnly: boolean?)
 	S.busyListing = false
 	S.lastServerScanAt = os.clock()
 	S.lastRepriceCheckAt = os.clock()
+	if CONFIG.AutoReprice5mEnabled and (S.listedCount > 0 or next(S.listingMeta) ~= nil) then
+		S.nextReprice5mAt = os.clock() + (tonumber(CONFIG.AutoRepriceIntervalSec) or 300)
+	end
 	if singlePassOnly and not S.manualRun then S.running = false end
 	if updateUI then pcall(updateUI, false) end
 	logMsg("Auto-Seller pass finished")
@@ -4559,7 +4626,7 @@ sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 sg.Parent = PlayerGui
 
 local FULL_W = 452
-local FULL_H = 532
+local FULL_H = 564
 local MINI_H = 44
 local isMinimized = false
 
@@ -4972,8 +5039,8 @@ attachHoverTween(relistAllBtn, function()
 	return S.relistingAll and Color3.fromRGB(14, 116, 144) or Color3.fromRGB(20, 36, 54)
 end)
 
--- BLOCK 3: Settings & Anti-AFK (y=206, h=122)
-local settingsBlk, vvxSummaryLbl = makeSectionBlock(206, 122, "НАСТРОЙКИ И ЗАЩИТА")
+-- BLOCK 3: Settings & Anti-AFK (y=206, h=154)
+local settingsBlk, vvxSummaryLbl = makeSectionBlock(206, 154, "НАСТРОЙКИ И ЗАЩИТА")
 vvxSummaryLbl.TextColor3 = C_MUTED
 vvxSummaryLbl.Text = "VVX syncing..."
 
@@ -5016,8 +5083,15 @@ row4.BackgroundTransparency = 1
 local autoHopBtn, autoHopSt = makeSwitchBtn(row4, 0.00, 0.49, "AutoHop: ON")
 local antiAfkBtn, antiAfkSt = makeSwitchBtn(row4, 0.51, 0.49, "Anti-AFK (20m): ON")
 
--- BLOCK 4: Rich Players Gems Leaderboard (y=334, h=132)
-local richBlk, richSummaryLbl = makeSectionBlock(334, 132, "ИГРОКИ СЕРВЕРА (GEMS)")
+local row5 = Instance.new("Frame", settingsBlk)
+row5.Position = UDim2.fromOffset(10, 119)
+row5.Size = UDim2.new(1, -20, 0, 28)
+row5.BackgroundTransparency = 1
+local reprice5mBtn, reprice5mSt = makeSwitchBtn(row5, 0.00, 0.62, "5m Сервер (-100💎): ON")
+local repriceNowBtn, repriceNowSt = makeSwitchBtn(row5, 0.64, 0.36, "Парсить -100")
+
+-- BLOCK 4: Rich Players Gems Leaderboard (y=366, h=132)
+local richBlk, richSummaryLbl = makeSectionBlock(366, 132, "ИГРОКИ СЕРВЕРА (GEMS)")
 richSummaryLbl.TextColor3 = C_CYAN
 richSummaryLbl.Text = "Scanning..."
 
@@ -5092,7 +5166,7 @@ end
 
 -- Clean Footer Pill (no logs, just compact protection & VVX status)
 local footerLbl = Instance.new("TextLabel", body)
-footerLbl.Position = UDim2.fromOffset(16, 471)
+footerLbl.Position = UDim2.fromOffset(16, 503)
 footerLbl.Size = UDim2.new(1, -32, 0, 14)
 footerLbl.BackgroundTransparency = 1
 footerLbl.Text = "Anti-AFK (20m+): ACTIVE  •  Resets: 0"
@@ -5103,6 +5177,7 @@ footerLbl.TextXAlignment = Enum.TextXAlignment.Left
 footerLbl.TextTruncate = Enum.TextTruncate.AtEnd
 
 local STEP_PRESETS = {
+	{ mode = "flat_500", flat = 100, mult = 0.90 },
 	{ mode = "flat_500", flat = 500, mult = 0.90 },
 	{ mode = "flat_500", flat = 1000, mult = 0.90 },
 	{ mode = "pct", flat = 500, mult = 0.90 },
@@ -5153,6 +5228,21 @@ antiAfkBtn.MouseButton1Click:Connect(function()
 	CONFIG.AntiAfkEnabled = not CONFIG.AntiAfkEnabled
 	saveLearnedSpec()
 	if updateUI then updateUI(true) end
+end)
+
+reprice5mBtn.MouseButton1Click:Connect(function()
+	CONFIG.AutoReprice5mEnabled = not CONFIG.AutoReprice5mEnabled
+	if CONFIG.AutoReprice5mEnabled and (S.listedCount > 0 or next(S.listingMeta) ~= nil) then
+		S.nextReprice5mAt = os.clock() + (tonumber(CONFIG.AutoRepriceIntervalSec) or 300)
+	elseif not CONFIG.AutoReprice5mEnabled then
+		S.nextReprice5mAt = 0
+	end
+	saveLearnedSpec()
+	if updateUI then updateUI(true) end
+end)
+
+repriceNowBtn.MouseButton1Click:Connect(function()
+	task.spawn(runServerReprice5m, true)
 end)
 
 hopNowBtn.MouseButton1Click:Connect(function()
@@ -5253,6 +5343,19 @@ updateUI = function(skipStatsRefresh: boolean?)
 	autoHopBtn.Text = CONFIG.AutoHopEnabled and "AutoHop: ON" or "AutoHop: OFF"
 	antiAfkBtn.Text = CONFIG.AntiAfkEnabled and "Anti-AFK (20m): ON" or "Anti-AFK (20m): OFF"
 
+	local step5m = tonumber(CONFIG.AutoRepriceUndercut) or 100
+	if not CONFIG.AutoReprice5mEnabled then
+		reprice5mBtn.Text = string.format("5m Сервер (-%d💎): OFF", step5m)
+	elseif S.reprice5mRunning then
+		reprice5mBtn.Text = string.format("5m Сервер (-%d💎): Скан...", step5m)
+	elseif (S.listedCount > 0 or next(S.listingMeta) ~= nil) and (S.nextReprice5mAt or 0) > os.clock() then
+		local rem = math.max(0, math.ceil((S.nextReprice5mAt :: number) - os.clock()))
+		reprice5mBtn.Text = string.format("5m (-%d💎): %02d:%02d", step5m, math.floor(rem / 60), rem % 60)
+	else
+		reprice5mBtn.Text = string.format("5m Сервер (-%d💎): ON", step5m)
+	end
+	repriceNowBtn.Text = S.reprice5mRunning and "Сканю..." or ("Парсить -" .. tostring(step5m))
+
 	hopNowBtn.Text = S.continuousHop and string.format("Stop (%d)", math.max(1, S.hopAttempt))
 		or (S.hopping and "Hopping..." or "Hop Srv ↗")
 	smoothSet(hopNowBtn, {
@@ -5267,6 +5370,8 @@ updateUI = function(skipStatsRefresh: boolean?)
 	styleToggle(boothAutoBtn, boothAutoSt, CONFIG.AutoTriggerAtBooth, C_CYAN)
 	styleToggle(autoHopBtn, autoHopSt, CONFIG.AutoHopEnabled, Color3.fromRGB(74, 222, 128))
 	styleToggle(antiAfkBtn, antiAfkSt, CONFIG.AntiAfkEnabled, Color3.fromRGB(52, 211, 153))
+	styleToggle(reprice5mBtn, reprice5mSt, CONFIG.AutoReprice5mEnabled, Color3.fromRGB(56, 189, 248))
+	styleToggle(repriceNowBtn, repriceNowSt, not S.reprice5mRunning, Color3.fromRGB(168, 85, 247))
 
 	startBtn.Text = S.running and "■  Stop Seller" or "▶  Start Seller"
 	smoothSet(startBtn, { BackgroundColor3 = S.running and C_RED or C_GREEN }, 0.18)
@@ -5406,12 +5511,23 @@ task.spawn(function()
 				local near = detectPlayerAtBooth()
 				local changed = (near ~= S.atBooth)
 				S.atBooth = near
+				local hasListings = (S.listedCount > 0) or (next(S.listingMeta) ~= nil)
+				if CONFIG.AutoReprice5mEnabled and hasListings and not S.running and not S.busyListing and not S.reprice5mRunning and not S.unlistingAll then
+					if (S.nextReprice5mAt or 0) <= 0 then
+						S.nextReprice5mAt = os.clock() + (tonumber(CONFIG.AutoRepriceIntervalSec) or 300)
+					end
+				elseif not hasListings then
+					S.nextReprice5mAt = 0
+				end
 				if near and CONFIG.AutoTriggerAtBooth and not S.boothTriggeredThisVisit and not S.running and not S.unlistingAll then
 					S.boothTriggeredThisVisit = true
 					logMsg("Booth UI opened -> starting audit & quick-sell!")
 					S.running = true
 					task.spawn(runAutoSellerLoop, true)
-				elseif near and CONFIG.PriceMode == "beat_lowest" and not S.running and not S.repricingBusy and not S.unlistingAll
+				elseif CONFIG.AutoReprice5mEnabled and hasListings and not S.running and not S.busyListing and not S.repricingBusy and not S.reprice5mRunning and not S.unlistingAll
+					and (S.nextReprice5mAt or 0) > 0 and os.clock() >= (S.nextReprice5mAt :: number) then
+					runServerReprice5m(false)
+				elseif not CONFIG.AutoReprice5mEnabled and near and CONFIG.PriceMode == "beat_lowest" and not S.running and not S.repricingBusy and not S.unlistingAll
 					and (os.clock() - (S.lastRepriceCheckAt or 0) >= 5.0) then
 					S.lastRepriceCheckAt = os.clock()
 					local mpNow = findMarketplaceGui()
@@ -5441,7 +5557,9 @@ task.spawn(function()
 				elseif not near then
 					S.boothTriggeredThisVisit = false
 				end
-				if changed and updateUI then pcall(updateUI, false) end
+				if changed or (CONFIG.AutoReprice5mEnabled and hasListings) then
+					if updateUI then pcall(updateUI, false) end
+				end
 				task.wait(1.5)
 			end
 		end)
