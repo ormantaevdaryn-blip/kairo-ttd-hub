@@ -1,0 +1,2089 @@
+--!nonstrict
+-- Kairo TTD Plaza Auto-Seller (Trading Plaza / Booth & Auction Auto-Lister)
+-- Inspects your live Gem balance (Currencies.Gems), existing listings (MarketplaceUnitsSelling),
+-- calculates market price in Gems (510+ units VaultedValuesX + Shiny support), and auto-lists units.
+
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TeleportService = game:GetService("TeleportService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local GuiService = game:GetService("GuiService")
+local okVim, VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end)
+if not okVim then VirtualInputManager = nil end
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+if type(ENV) == "table" and type(ENV.TTD_PLAZA_SELLER) == "table" then
+	ENV.TTD_PLAZA_SELLER.cancelled = true
+end
+local RUN = { cancelled = false }
+if type(ENV) == "table" then ENV.TTD_PLAZA_SELLER = RUN end
+
+local GUI_NAME = "KairoPlazaSellerGui"
+local oldGui = PlayerGui:FindFirstChild(GUI_NAME)
+if oldGui then oldGui:Destroy() end
+
+local CONFIG = {
+	PriceMultiplier = 0.92,      -- 0.92 = ставим на 8% ниже Current Lowest Price (или 85% от рынка если N/A)
+	PriceMode = "beat_lowest",   -- "beat_lowest" (ниже Current Lowest Price) | "market" (% от VaultedValuesX)
+	TrashGemThreshold = 1000,    -- всё дешевле 1000 Gems продаётся за Coins через SellTroops
+	SellTrashForCoins = true,    -- продавать мусор (< 1000 Gems) за Coins перед выставлением
+	AutoTriggerAtBooth = true,   -- авто-запуск при подходе к стойке / открытии GUI стойки
+	BoothDetectRadius = 16,      -- дистанция подхода к стойке в стадах
+	MinPrice = 10,               -- минимум Gems за лот при выставлении (если lowest маленький, например 200)
+	MaxSlots = 15,               -- максимум слотов (в интерфейсе учитывается реальный счётчик X/10 или X/15)
+	DelayBetweenLists = 0.45,    -- пауза между выставлением юнитов (сек)
+	LoopInterval = 4.0,          -- пауза цикла проверки новых юнитов / продаж
+	SortMode = "rich_first",     -- "rich_first" | "cheap_first"
+	SkipEquipped = true,         -- не трогать юнитов из активного хотбара
+	Mode = "booth",              -- "booth" (UI Sell Units) | "auction" (Auction_List)
+	AutoHopEnabled = true,       -- авто-переход на более полный сервер, если тут мало людей и будка ещё не занята
+	AutoHopRatio = 0.75,         -- прыгать если занято меньше 75% мест (например < 30/40)
+	MinHopGain = 4,              -- минимум на сколько больше игроков должно быть на новом сервере
+	AutoHopInterval = 18,        -- интервал проверки более крупных серверов (сек)
+	SaveFile = "kairo_plaza_seller_v2.json",
+	BlockedRemotes = {
+		["Test Remotes [Don't Fire/Invoke Them Or You Will Be Kicked]"] = true,
+	},
+	FallbackByRarity = {
+		Basic = 25,
+		Uncommon = 50,
+		Rare = 100,
+		Epic = 250,
+		Legendary = 500,
+		Mythic = 2500,
+		Exclusive = 5000,
+		Godly = 25000,
+		Ultimate = 150000,
+		Celestial = 350000,
+	},
+	IgnoreUnitIds = {
+		-- ["TitanSpeakerman3"] = true,
+	},
+}
+
+-- VaultedValuesX Price Table (510 units: normal v / shiny sv)
+local PRICES: { [string]: { n: string, r: string, v: number, sv: number } } = {
+	["TitanSpeakerman3"] = { n = "Titan Speakerman 3.0", r = "Celestial", v = 5750000, sv = 0 },
+	["TitanColosseusMaximus"] = { n = "Titan Colosseus Maximus", r = "Celestial", v = 3500000, sv = 0 },
+	["ChainedWatchmanOfDoom"] = { n = "Chained Watchman Of Doom", r = "Celestial", v = 1375000, sv = 45000000 },
+	["PuppetMasterTVMan"] = { n = "Puppet Master TV Man", r = "Celestial", v = 750000, sv = 15000000 },
+	["TitanAbomination"] = { n = "Titan Abomination", r = "Celestial", v = 700000, sv = 150000000 },
+	["OmegaReactorOverlord"] = { n = "Omega Reactor Overlord", r = "Celestial", v = 650000, sv = 25000000 },
+	["TitanWatchmanOfDoom"] = { n = "Titan Watchman Of Doom", r = "Celestial", v = 650000, sv = 5000000 },
+	["FuturisticG-Man"] = { n = "Futuristic G-Man", r = "Celestial", v = 625000, sv = 10000000 },
+	["ExecutionerTitanSpeakerman"] = { n = "Executioner Speakerman", r = "Celestial", v = 575000, sv = 4750000 },
+	["PlasmaTitanCameraman"] = { n = "Plasma Titan Cameraman", r = "Celestial", v = 500000, sv = 5750000 },
+	["SummerJuggernaut"] = { n = "Summer Juggernaut", r = "Celestial", v = 425000, sv = 5000000 },
+	["TitanKrampus"] = { n = "Titan Krampus", r = "Celestial", v = 375000, sv = 6000000 },
+	["TitanMafiaToilet"] = { n = "Titan Mafia Toilet", r = "Celestial", v = 350000, sv = 20000000 },
+	["GoldenTitanSpeakerman"] = { n = "Golden Speakerman Titan", r = "Ultimate", v = 12000000, sv = 0 },
+	["TelanthricTitan"] = { n = "Telanthric Titan", r = "Ultimate", v = 10250000, sv = 1200000000 },
+	["NukeTVMan"] = { n = "Nuke Titan TV Man", r = "Ultimate", v = 7250000, sv = 800000000 },
+	["UpgradedTitanClockman"] = { n = "Upgraded Titan Clockman", r = "Ultimate", v = 6250000, sv = 0 },
+	["FrostTitanSpeakerman"] = { n = "Frost Speakerman Titan", r = "Ultimate", v = 6000000, sv = 1000000000 },
+	["HackedJuggernautTitan"] = { n = "Hacked Juggernaut Titan", r = "Ultimate", v = 5000000, sv = 1350000000 },
+	["UpgradedTitanDrilldragon"] = { n = "Upgraded Titan Drilldragon", r = "Ultimate", v = 2250000, sv = 300000000 },
+	["ChronoClockman"] = { n = "Chrono Clockman", r = "Ultimate", v = 1500000, sv = 1180000000 },
+	["FuturisticTitanSpeakerman"] = { n = "Futuristic Titan Speakerman", r = "Ultimate", v = 1400000, sv = 800000000 },
+	["TitanWarlordClockman"] = { n = "Titan Warlord Clockman", r = "Ultimate", v = 1125000, sv = 35000000 },
+	["Jeffrey"] = { n = "Jeffrey", r = "Ultimate", v = 1000000, sv = 12500000 },
+	["QuantumCameraman"] = { n = "Quantum Cameraman", r = "Ultimate", v = 1000000, sv = 6750000 },
+	["TitanCryoClockStriker"] = { n = "Titan Cryo Clock Striker", r = "Ultimate", v = 1000000, sv = 140000000 },
+	["TitanAstroDuchess"] = { n = "Titan Astro Duchess", r = "Ultimate", v = 800000, sv = 800000000 },
+	["SinisterTitanClockman"] = { n = "Sinister Titan Clockman", r = "Ultimate", v = 775000, sv = 15000000 },
+	["UpgradedTitanDrillMan"] = { n = "Upgraded Titan Drillman", r = "Ultimate", v = 750000, sv = 350000000 },
+	["TitanGlacierTVMan"] = { n = "Titan Glacier TV Man", r = "Ultimate", v = 550000, sv = 10000000 },
+	["CloneTitanTVMan"] = { n = "Clone Titan TV Man", r = "Ultimate", v = 500000, sv = 11500000 },
+	["AngelicGuardian"] = { n = "Angelic Guardian", r = "Ultimate", v = 325000, sv = 9250000 },
+	["TitanClockmaker"] = { n = "Titan Clockmaker", r = "Ultimate", v = 230000, sv = 3750000 },
+	["TitanPlungerCameraman"] = { n = "Titan Plunger Cameraman", r = "Ultimate", v = 210000, sv = 10000000 },
+	["OwnerCameraman"] = { n = "Owner Cameraman", r = "Ultimate", v = 192500, sv = 5000000 },
+	["TitanBucketHeadSpeakerWoman"] = { n = "Titan Bucket Head Speaker Woman", r = "Ultimate", v = 187500, sv = 6000000 },
+	["FuturisticTitanCameraman"] = { n = "Futuristic Titan Cameraman", r = "Ultimate", v = 150000, sv = 5000000 },
+	["TitanGardeningCameraman"] = { n = "Titan Gardening Cameraman", r = "Ultimate", v = 100000, sv = 1250000 },
+	["TitanPilgrimCameraman"] = { n = "Titan Pilgrim Cameraman", r = "Ultimate", v = 82500, sv = 1750000 },
+	["TitanYetiTVMan"] = { n = "Titan Yeti TV Man", r = "Ultimate", v = 29000, sv = 250000 },
+	["KaijuTitanSpeakerman"] = { n = "Komodo Speakerman Titan", r = "Ultimate", v = 0, sv = 0 },
+	["TitanReaperCameraman"] = { n = "Titan Reaper Cameraman", r = "Ultimate", v = 0, sv = 0 },
+	["ChiefClockman"] = { n = "Chief Clockman", r = "Godly", v = 1000000, sv = 0 },
+	["ChiefDrillman"] = { n = "Chief Drillman", r = "Godly", v = 900000, sv = 700000000 },
+	["GoldenFutureLargeClockman"] = { n = "Golden Future Large Clockman", r = "Godly", v = 500000, sv = 950000000 },
+	["TitanFreedomSpeakerman"] = { n = "Titan Freedom Speakerman", r = "Godly", v = 500000, sv = 350000000 },
+	["TitanGrillTVMan"] = { n = "Titan Grill TV Man", r = "Godly", v = 500000, sv = 60000000 },
+	["AquatitanSpeakerman"] = { n = "Aquatitan Speakerman", r = "Godly", v = 400000, sv = 67000000000 },
+	["TitanFireworkMan"] = { n = "Titan Firework Man", r = "Godly", v = 400000, sv = 975000000 },
+	["TitanDiceMan"] = { n = "Titan Dice Man", r = "Godly", v = 325000, sv = 5000000 },
+	["TitanPencilWoman"] = { n = "Titan Pencil Woman", r = "Godly", v = 325000, sv = 450000000 },
+	["RAMTVMan"] = { n = "RAM TV Man", r = "Godly", v = 150000, sv = 4250000 },
+	["WitchCamerawoman"] = { n = "Witch Camerawoman", r = "Godly", v = 130000, sv = 13500000 },
+	["FallenClockman"] = { n = "Fallen Clockman", r = "Godly", v = 125000, sv = 5000000 },
+	["TitanTurkeyMan"] = { n = "Titan Turkey Man", r = "Godly", v = 100000, sv = 9250000 },
+	["ManFaceMan"] = { n = "Man Face Man", r = "Godly", v = 82500, sv = 1000000 },
+	["GingerbreadHouse"] = { n = "Gingerbread House", r = "Godly", v = 75000, sv = 1200000 },
+	["KingDrillman"] = { n = "King Drillman", r = "Godly", v = 75000, sv = 3000000 },
+	["TitanDoomspeaker"] = { n = "Titan Doomspeaker", r = "Godly", v = 75000, sv = 4000000 },
+	["CameraMothership"] = { n = "Camera Mothership", r = "Godly", v = 70000, sv = 2500000 },
+	["ChillClockGuy"] = { n = "Chill Clock Guy", r = "Godly", v = 70000, sv = 4750000 },
+	["NutcrackerCameraman"] = { n = "Nutcracker Cameraman", r = "Godly", v = 60000, sv = 775000 },
+	["POVCameraman"] = { n = "POV Cameraman", r = "Godly", v = 60000, sv = 1800000 },
+	["MechBunnyTitan"] = { n = "Mech Bunny Titan", r = "Godly", v = 50000, sv = 450000000 },
+	["RainbowFutureLargeClockman"] = { n = "Rainbow Future Large Clockman", r = "Godly", v = 50000, sv = 925000 },
+	["TitanCenturionSpeakerman"] = { n = "Titan Centurion Speakerman", r = "Godly", v = 45000, sv = 125000 },
+	["TitanSwatCameraman"] = { n = "Titan Swat Cameraman", r = "Godly", v = 40000, sv = 2500000 },
+	["TitanReaperSpeakerman"] = { n = "Titan Reaper Speakerman", r = "Godly", v = 20000, sv = 150000 },
+	["UpgradedStriderToilet"] = { n = "Upgraded Strider Toilet", r = "Godly", v = 20000, sv = 525000 },
+	["VolcanicTitan"] = { n = "Volcanic Titan", r = "Godly", v = 20000, sv = 0 },
+	["CloneTitanCameraman"] = { n = "Clone Titan Cameraman", r = "Godly", v = 17500, sv = 475000 },
+	["MafiaBossCameraman"] = { n = "Mafia Boss Cameraman", r = "Godly", v = 17500, sv = 825000 },
+	["MysticalTitan"] = { n = "Mystical Titan", r = "Godly", v = 12500, sv = 87500 },
+	["TitanCameraStrider"] = { n = "Titan Camera Strider", r = "Godly", v = 12500, sv = 125000 },
+	["UpgradedTitanCinemaman"] = { n = "Upgraded Titan Cinemaman", r = "Godly", v = 12500, sv = 200000 },
+	["WastelandEnforcer"] = { n = "Wasteland Enforcer", r = "Godly", v = 12500, sv = 125000 },
+	["AxeUpgradedTitanSpeakerman"] = { n = "Axe Upgraded Titan Speakerman", r = "Godly", v = 10000, sv = 87500 },
+	["BossToiletUnit"] = { n = "Boss Toilet", r = "Godly", v = 10000, sv = 125000 },
+	["ChickenstormDrillman"] = { n = "Chickenstorm Drillman", r = "Godly", v = 10000, sv = 175000 },
+	["EmperorCameraman"] = { n = "Emperor Cameraman", r = "Godly", v = 10000, sv = 150000 },
+	["Larry"] = { n = "Larry", r = "Godly", v = 10000, sv = 150000 },
+	["SergeantDrillman"] = { n = "Sergeant Drillman", r = "Godly", v = 10000, sv = 475000 },
+	["TitanLuckbringerDrillman"] = { n = "Titan Luckbringer Drillman", r = "Godly", v = 10000, sv = 900000 },
+	["TitanParadoxDrillman"] = { n = "Titan Paradox Drillman", r = "Godly", v = 10000, sv = 225000 },
+	["CameraTurkey"] = { n = "Camera Turkey", r = "Godly", v = 7500, sv = 62500 },
+	["EternalClockTitan"] = { n = "Eternal Clock Titan", r = "Godly", v = 7500, sv = 100000 },
+	["TitanBasketman"] = { n = "Titan Basketman", r = "Godly", v = 7500, sv = 100000 },
+	["TitanCH4DCameraman"] = { n = "Titan CH4D Cameraman", r = "Godly", v = 7500, sv = 150000 },
+	["TitanPresentMan"] = { n = "Titan Present Man", r = "Godly", v = 7500, sv = 0 },
+	["SkibidiClaus"] = { n = "Skibidi Claus", r = "Godly", v = 6500, sv = 125000 },
+	["TitanFastArmoredCameraman"] = { n = "Titan Fast Armored Cameraman", r = "Godly", v = 6500, sv = 100000 },
+	["TitanCinnamonman"] = { n = "Titan Cinnamon Man", r = "Godly", v = 6250, sv = 62500 },
+	["LoveBladeCameraman"] = { n = "Love Blade Cameraman", r = "Godly", v = 5500, sv = 625000 },
+	["Bartholomew"] = { n = "Bartholomew", r = "Godly", v = 5000, sv = 150000 },
+	["TitanShiverguardClockman"] = { n = "Titan Shiverguard Clockman", r = "Godly", v = 5000, sv = 15000 },
+	["IceEmperorTitanCameraman"] = { n = "Ice Emperor Titan Cameraman", r = "Godly", v = 3750, sv = 17500 },
+	["FuturisticScientist"] = { n = "Futuristic Scientist", r = "Godly", v = 3000, sv = 25000 },
+	["FuturisticTitanTVMan"] = { n = "Futuristic Titan TV Man", r = "Godly", v = 3000, sv = 25000 },
+	["SnowglobeTVMan"] = { n = "Snowglobe TV Man", r = "Godly", v = 2250, sv = 30000 },
+	["OracleSpeakerman"] = { n = "Oracle Speakerman", r = "Godly", v = 800, sv = 10000 },
+	["CopCameraman"] = { n = "Cop Cameraman", r = "Godly", v = 0, sv = 0 },
+	["CrossSpeakerwoman"] = { n = "Cross Speakerwoman", r = "Godly", v = 0, sv = 0 },
+	["KrampusCameraman"] = { n = "Krampus Cameraman", r = "Godly", v = 0, sv = 0 },
+	["LowFlowTVMan"] = { n = "Low Flow TV Man", r = "Godly", v = 0, sv = 0 },
+	["TitanCactusMan"] = { n = "Titan Cactus Man", r = "Exclusive", v = 5000000, sv = 0 },
+	["TitanInfectedSpeakerman"] = { n = "Titan Infected Speakerman", r = "Exclusive", v = 3750000, sv = 850000000 },
+	["DJTVMan"] = { n = "DJ TV Man", r = "Exclusive", v = 1750000, sv = 16700000000 },
+	["GammaRaySniper"] = { n = "Gamma Ray Sniper", r = "Exclusive", v = 1500000, sv = 800000000 },
+	["OctopusVIP"] = { n = "Octopus VIP", r = "Exclusive", v = 1400000, sv = 14000000 },
+	["TitanMicrophoneMan"] = { n = "Titan Microphone Man", r = "Exclusive", v = 1100000, sv = 16000000 },
+	["TitanMeatballMan"] = { n = "Titan Meatball Man", r = "Exclusive", v = 1000000, sv = 280000000 },
+	["Backman"] = { n = "Backman", r = "Exclusive", v = 900000, sv = 13500000 },
+	["Telanthric"] = { n = "Telanthric", r = "Exclusive", v = 875000, sv = 450000000 },
+	["UpgradedScientistClockman"] = { n = "Upgraded Scientist Clockman", r = "Exclusive", v = 725000, sv = 11500000 },
+	["EngineerSpeakerman"] = { n = "Engineer Speakerman", r = "Exclusive", v = 675000, sv = 11250000 },
+	["CarnivalBassBlasterSpeakerman"] = { n = "Carnival Bass Blaster Speakerman", r = "Exclusive", v = 600000, sv = 100000000 },
+	["EngineerCameraman"] = { n = "Engineer Cameraman", r = "Exclusive", v = 600000, sv = 0 },
+	["SpiderTV"] = { n = "Spider TV", r = "Exclusive", v = 600000, sv = 1500000000 },
+	["ScientistCameraman1337"] = { n = "Scientist Cameraman 1337", r = "Exclusive", v = 575000, sv = 5000000 },
+	["TitanForcefieldMan"] = { n = "Titan Forcefield Man", r = "Exclusive", v = 525000, sv = 5250000 },
+	["TitanPrinterMan"] = { n = "Titan Printer Man", r = "Exclusive", v = 350000, sv = 20000000 },
+	["TitanFanman"] = { n = "Titan Fanman", r = "Exclusive", v = 275000, sv = 450000000 },
+	["TitanTrapMan"] = { n = "Titan Trap Man", r = "Exclusive", v = 275000, sv = 5000000 },
+	["GalaxyTungTung"] = { n = "Galaxy Tung Tung", r = "Exclusive", v = 250000, sv = 13500000 },
+	["LargeForcefieldCameraman"] = { n = "Large Forcefield Cameraman", r = "Exclusive", v = 207500, sv = 775000 },
+	["HyperUpgradedTitanSpeakerman"] = { n = "Hyper Upgraded Titan Speakerman", r = "Exclusive", v = 200000, sv = 500000000 },
+	["TitanForcefieldWoman"] = { n = "Titan Forcefield Woman", r = "Exclusive", v = 200000, sv = 1750000 },
+	["CorruptBombardiroCrocodilo"] = { n = "Corrupt Bombardiro Crocodilo", r = "Exclusive", v = 175000, sv = 20000000 },
+	["PrinterHenchman"] = { n = "Printer Henchman", r = "Exclusive", v = 137500, sv = 4750000 },
+	["ZombieTitanTVMan"] = { n = "Zombie Titan TV Man", r = "Exclusive", v = 125000, sv = 2000000 },
+	["ForcefieldCameraman"] = { n = "Forcefield Cameraman", r = "Exclusive", v = 120000, sv = 307500 },
+	["Lucky3DPrinterman"] = { n = "Lucky 3D Printerman", r = "Exclusive", v = 112500, sv = 1750000 },
+	["CageScientistClockman"] = { n = "Cage Scientist Clockman", r = "Exclusive", v = 100000, sv = 0 },
+	["CyberTitanCameraman"] = { n = "Cyber Titan Cameraman", r = "Exclusive", v = 100000, sv = 1250000 },
+	["RingmasterCameraman"] = { n = "Ringmaster Cameraman", r = "Exclusive", v = 100000, sv = 4250000 },
+	["TitanSamuraiSpeakerwoman"] = { n = "Titan Samurai Speakerwoman", r = "Exclusive", v = 100000, sv = 3750000 },
+	["ZombieHordeCameraman"] = { n = "Zombie Horde Cameraman", r = "Exclusive", v = 92500, sv = 8000000 },
+	["TitanAngelicCameraman"] = { n = "Titan Angelic Cameraman", r = "Exclusive", v = 85000, sv = 4250000 },
+	["NorthernTitanClockman"] = { n = "Northern Titan Clockman", r = "Exclusive", v = 80000, sv = 900000 },
+	["TitanAlienMan"] = { n = "Titan Alien Man", r = "Exclusive", v = 80000, sv = 925000 },
+	["BalloonPopTVMan"] = { n = "Balloon Pop TV Man", r = "Exclusive", v = 75000, sv = 1500000 },
+	["TitanSamuraiCameraman"] = { n = "Titan Samurai Cameraman", r = "Exclusive", v = 70000, sv = 9000000 },
+	["TitanSantaTVMan"] = { n = "Titan Santa TV Man", r = "Exclusive", v = 70000, sv = 1225000 },
+	["AstroBossToilet"] = { n = "Astro Boss Toilet", r = "Exclusive", v = 60000, sv = 575000 },
+	["CameramanCommander"] = { n = "Commander Cameraman", r = "Exclusive", v = 60000, sv = 0 },
+	["CornFarmer"] = { n = "Corn Farmer", r = "Exclusive", v = 60000, sv = 700000 },
+	["JuggernautTitanTVMan"] = { n = "Juggernaut Titan TV Man", r = "Exclusive", v = 60000, sv = 525000 },
+	["SigmaDrillman"] = { n = "Sigma Drillman", r = "Exclusive", v = 60000, sv = 45000000 },
+	["SpeakerRepairDrone"] = { n = "Speaker Repair Drone", r = "Exclusive", v = 60000, sv = 9223372036854776000 },
+	["TitanSantaCameraman"] = { n = "Titan Santa Cameraman", r = "Exclusive", v = 60000, sv = 225000 },
+	["TitanSpeakerStrider"] = { n = "Titan Speaker Strider", r = "Exclusive", v = 57500, sv = 387500 },
+	["TitanAdminCameraman"] = { n = "Titan Admin Cameraman", r = "Exclusive", v = 52500, sv = 1250000 },
+	["ChronoSkull"] = { n = "Chrono Skull", r = "Exclusive", v = 50000, sv = 3000000 },
+	["SamuraiCameraman"] = { n = "Samurai Cameraman", r = "Exclusive", v = 50000, sv = 500000 },
+	["ShogunCameraman"] = { n = "Shogun Cameraman", r = "Exclusive", v = 50000, sv = 525000 },
+	["TitanEggreaper"] = { n = "Titan Eggreaper", r = "Exclusive", v = 42500, sv = 1000000 },
+	["BossToilet5"] = { n = "Boss Toilet 5.0", r = "Exclusive", v = 40000, sv = 750000 },
+	["Chair"] = { n = "Chair", r = "Exclusive", v = 40000, sv = 6500000 },
+	["VikingSpeakerman"] = { n = "Viking Speakerman", r = "Exclusive", v = 37500, sv = 625000 },
+	["ScientistSpeakerman"] = { n = "Scientist Speakerman", r = "Exclusive", v = 35000, sv = 650000 },
+	["TitanTitanMan"] = { n = "Titan Titan Man", r = "Exclusive", v = 35000, sv = 1000000 },
+	["ForcefieldSpeakerman"] = { n = "Forcefield Speakerman", r = "Exclusive", v = 32500, sv = 100000 },
+	["BrutusTheBound"] = { n = "Brutus The Bound", r = "Exclusive", v = 30000, sv = 3500000 },
+	["CameraDrone"] = { n = "Camera Repair Drone", r = "Exclusive", v = 30000, sv = 0 },
+	["DiceCameraman"] = { n = "Dice Cameraman", r = "Exclusive", v = 30000, sv = 50000 },
+	["DisasterScientistMech"] = { n = "Disaster Scientist Mech", r = "Exclusive", v = 30000, sv = 5000000 },
+	["DualBladeSamuraiCameraman"] = { n = "Dual Blade Samurai Cameraman", r = "Exclusive", v = 30000, sv = 70000 },
+	["InfectedFutureClockman"] = { n = "Infected Future Clockman", r = "Exclusive", v = 30000, sv = 175000 },
+	["InfectedToilet"] = { n = "Infected Toilet", r = "Exclusive", v = 30000, sv = 2000000 },
+	["SpeakerDrillPencilClockTVCameraman"] = { n = "Speaker Drill Pencil Clock TV Cameraman", r = "Exclusive", v = 30000, sv = 1750000 },
+	["SwatMutantToilet"] = { n = "Swat Mutant Toilet", r = "Exclusive", v = 30000, sv = 0 },
+	["TitanBeachBallMan"] = { n = "Titan Beach Ball Man", r = "Exclusive", v = 30000, sv = 0 },
+	["TitanOctopusMan"] = { n = "Titan Octopus Man", r = "Exclusive", v = 30000, sv = 55000 },
+	["TitanReaperTVMan"] = { n = "Titan Reaper TV Man", r = "Exclusive", v = 30000, sv = 2750000 },
+	["AstroUpgradedTitanCameraman"] = { n = "Astro Upgraded Titan Cameraman", r = "Exclusive", v = 27500, sv = 0 },
+	["HunterAstroMutant"] = { n = "Hunter Astro Mutant", r = "Exclusive", v = 27500, sv = 90000 },
+	["TitanChimneyMan"] = { n = "Titan Chimney Man", r = "Exclusive", v = 27500, sv = 70000 },
+	["TitanCrocodileSpeakerman"] = { n = "Titan Crocodile Speakerman", r = "Exclusive", v = 27500, sv = 125000 },
+	["AstroLargeTVMan"] = { n = "Astro Large TV Man", r = "Exclusive", v = 25000, sv = 0 },
+	["BeretCameraman"] = { n = "Beret Cameraman", r = "Exclusive", v = 25000, sv = 0 },
+	["Clockwoman"] = { n = "Clockwoman", r = "Exclusive", v = 25000, sv = 0 },
+	["Drillwoman"] = { n = "Drillwoman", r = "Exclusive", v = 25000, sv = 9000000 },
+	["InfectedPlungerMan"] = { n = "Infected Plunger Man", r = "Exclusive", v = 25000, sv = 600 },
+	["SamuraiSpeakerman"] = { n = "Samurai Speakerman", r = "Exclusive", v = 25000, sv = 0 },
+	["TheGoldenSkibidi"] = { n = "The Golden Skibidi", r = "Exclusive", v = 25000, sv = 300000 },
+	["TitanClockMan"] = { n = "Titan Clock Man", r = "Exclusive", v = 25000, sv = 0 },
+	["GiraffaMeloniera"] = { n = "Giraffa Meloniera", r = "Exclusive", v = 22000, sv = 1000000 },
+	["BombardiroCrocodilo"] = { n = "Bombardiro Crocodilo", r = "Exclusive", v = 20000, sv = 1000000 },
+	["CorruptedTitanClockMan"] = { n = "Corrupted Titan Clock Man", r = "Exclusive", v = 20000, sv = 400000 },
+	["Fanman"] = { n = "Fanman", r = "Exclusive", v = 20000, sv = 0 },
+	["GravityGunCameraman"] = { n = "Gravity Gun Cameraman", r = "Exclusive", v = 20000, sv = 2000000 },
+	["GreenLaserCameraman"] = { n = "Green Laser Cameraman", r = "Exclusive", v = 20000, sv = 200000 },
+	["iamEvan"] = { n = "iamEvan", r = "Exclusive", v = 20000, sv = 500000 },
+	["LargePrinterMan"] = { n = "Large Printer Man", r = "Exclusive", v = 20000, sv = 0 },
+	["PrinterMan"] = { n = "Printer Man", r = "Exclusive", v = 20000, sv = 0 },
+	["StreamerCameraman"] = { n = "Streamer Cameraman", r = "Exclusive", v = 20000, sv = 0 },
+	["SummonerPencilman"] = { n = "Summoner Pencilman", r = "Exclusive", v = 20000, sv = 0 },
+	["TitanKrakenSpeakerman"] = { n = "Titan Kraken Speakerman", r = "Exclusive", v = 20000, sv = 500000 },
+	["TitanLeviathanSpeakerman"] = { n = "Titan Leviathan Speakerman", r = "Exclusive", v = 20000, sv = 500000 },
+	["ToiletMan"] = { n = "Toilet Man", r = "Exclusive", v = 20000, sv = 0 },
+	["UpgradedLargeLaserCameraman"] = { n = "Upgraded Large Laser Cameraman", r = "Exclusive", v = 20000, sv = 0 },
+	["TVWoman"] = { n = "TV Woman", r = "Exclusive", v = 17500, sv = 0 },
+	["DarkPrinterMan"] = { n = "Dark Printer Man", r = "Exclusive", v = 15000, sv = 0 },
+	["DJSpeakerman"] = { n = "DJ Speakerman", r = "Exclusive", v = 15000, sv = 0 },
+	["JetpackCameraman"] = { n = "Jetpack Cameraman", r = "Exclusive", v = 15000, sv = 0 },
+	["SaberMutantToilet"] = { n = "Saber Mutant Toilet", r = "Exclusive", v = 15000, sv = 0 },
+	["ScientistMech"] = { n = "Scientist Mech", r = "Exclusive", v = 15000, sv = 0 },
+	["SwordLargeCameraman"] = { n = "Sword Large Cameraman", r = "Exclusive", v = 15000, sv = 0 },
+	["TitanDrillMan"] = { n = "Titan Drillman", r = "Exclusive", v = 15000, sv = 0 },
+	["UpgradedCameraSpider"] = { n = "Upgraded Camera Spider", r = "Exclusive", v = 15000, sv = 0 },
+	["ScientistTVMan"] = { n = "Scientist TV Man", r = "Exclusive", v = 12500, sv = 0 },
+	["AmplifierMicrophoneMan"] = { n = "Amplifier Microphone Man", r = "Exclusive", v = 10000, sv = 600000 },
+	["FlamethrowerCameraman"] = { n = "Flamethrower Cameraman", r = "Exclusive", v = 10000, sv = 0 },
+	["GhostCameraman"] = { n = "Ghost Cameraman", r = "Exclusive", v = 10000, sv = 0 },
+	["LargeFanman"] = { n = "Large Fanman", r = "Exclusive", v = 10000, sv = 0 },
+	["LargeScientistCameraman"] = { n = "Large Scientist Cameraman", r = "Exclusive", v = 10000, sv = 550000000 },
+	["ScientistCameraman"] = { n = "Scientist Cameraman", r = "Exclusive", v = 10000, sv = 157000000 },
+	["TitanCameraman"] = { n = "Titan Cameraman", r = "Exclusive", v = 10000, sv = 0 },
+	["TitanOrcaSpeakerman"] = { n = "Titan Orca Speakerman", r = "Exclusive", v = 10000, sv = 9200 },
+	["TitanSharkSpeakerman"] = { n = "Titan Shark Speakerman", r = "Exclusive", v = 10000, sv = 4600 },
+	["CrabCameraman"] = { n = "Crab Cameraman", r = "Exclusive", v = 9500, sv = 0 },
+	["BombombiniGusini"] = { n = "Bombombini Gusini", r = "Exclusive", v = 7500, sv = 400 },
+	["MaceCameraman"] = { n = "Mace Cameraman", r = "Exclusive", v = 7500, sv = 0 },
+	["VeryImportantTitan"] = { n = "Very Important Titan", r = "Exclusive", v = 7500, sv = 225000 },
+	["JetpackMaceCameraman"] = { n = "Jetpack Mace Cameraman", r = "Exclusive", v = 7000, sv = 0 },
+	["ShrimpSpeakerman"] = { n = "Shrimp Speakerman", r = "Exclusive", v = 6500, sv = 0 },
+	["MicrophoneMan"] = { n = "Microphone Man", r = "Exclusive", v = 6000, sv = 0 },
+	["ShieldCameraman"] = { n = "Shield Cameraman", r = "Exclusive", v = 5000, sv = 750000 },
+	["AnnouncerCameraman"] = { n = "Announcer Cameraman", r = "Exclusive", v = 3750, sv = 800000 },
+	["BassMicrophoneMan"] = { n = "Bass Microphone Man", r = "Exclusive", v = 3500, sv = 0 },
+	["OctopusCameraman"] = { n = "Octopus Cameraman", r = "Exclusive", v = 3000, sv = 0 },
+	["OctopusTVMan"] = { n = "Octopus TV Man", r = "Exclusive", v = 3000, sv = 0 },
+	["ToxicUpgradedTitanCameraman"] = { n = "Toxic Upgraded Titan Cameraman", r = "Exclusive", v = 3000, sv = 800000 },
+	["Tralala"] = { n = "Tralalero Tralala", r = "Exclusive", v = 2500, sv = 12500 },
+	["BrrBrrPatapim"] = { n = "Brr Brr Patapim", r = "Exclusive", v = 2400, sv = 20000 },
+	["BonecaAmbalabu"] = { n = "Boneca Ambalabu", r = "Exclusive", v = 2000, sv = 20000 },
+	["CameraSpider"] = { n = "Camera Spider", r = "Exclusive", v = 2000, sv = 210000 },
+	["CappuccinoAssassino"] = { n = "Cappuccino Assassino", r = "Exclusive", v = 2000, sv = 15000 },
+	["ChimpanziniBananini"] = { n = "Chimpanzini Bananini", r = "Exclusive", v = 2000, sv = 15000 },
+	["HamburgerTVMan"] = { n = "Hamburger TV Man", r = "Exclusive", v = 2000, sv = 0 },
+	["ShieldMicrophoneMan"] = { n = "Shield Microphone Man", r = "Exclusive", v = 2000, sv = 0 },
+	["HotDogSpeakerman"] = { n = "Hot Dog Speakerman", r = "Exclusive", v = 1500, sv = 0 },
+	["SawUpgradedTitanCameraman"] = { n = "Saw Upgraded Titan Cameraman", r = "Exclusive", v = 1500, sv = 650000 },
+	["TrapMan"] = { n = "Trap Man", r = "Exclusive", v = 1250, sv = 0 },
+	["HazmatCameraman"] = { n = "Hazmat Cameraman", r = "Exclusive", v = 1000, sv = 27500 },
+	["SpeakerSpider"] = { n = "Speaker Spider", r = "Exclusive", v = 1000, sv = 6500000 },
+	["StaticSpeakerman"] = { n = "Static Speakerman", r = "Exclusive", v = 1000, sv = 0 },
+	["VIPCameraman"] = { n = "VIP Cameraman", r = "Exclusive", v = 1000, sv = 10000 },
+	["TungTung"] = { n = "Tung Tung", r = "Exclusive", v = 800, sv = 600 },
+	["Pool"] = { n = "Pool", r = "Exclusive", v = 750, sv = 0 },
+	["SledgehammerSpeakerman"] = { n = "Sledgehammer Speakerman", r = "Exclusive", v = 250, sv = 10000 },
+	["BladeSpeakerman"] = { n = "Blade Speakerman", r = "Exclusive", v = 100, sv = 5000 },
+	["DementedTitanCameraman"] = { n = "Demented Titan Cameraman", r = "Exclusive", v = 0, sv = 0 },
+	["KingpinTitanCameraman"] = { n = "Kingpin Titan Cameraman", r = "Exclusive", v = 0, sv = 0 },
+	["PhysicianSpeakerman"] = { n = "Physician Speakerman", r = "Exclusive", v = 0, sv = 0 },
+	["CorruptedCameraman"] = { n = "Corrupted Cameraman", r = "Mythic", v = 1000000, sv = 0 },
+	["HammerPencilman"] = { n = "Hammer Pencilman", r = "Mythic", v = 325000, sv = 0 },
+	["SolarFlareTVMan"] = { n = "Solar Flare TV Man", r = "Mythic", v = 250000, sv = 0 },
+	["ChefTVMan"] = { n = "Chef TV Man", r = "Mythic", v = 187500, sv = 0 },
+	["TitanCloverMan"] = { n = "Titan Clover Man", r = "Mythic", v = 187500, sv = 175000 },
+	["TitanMogman"] = { n = "Titan Mogman", r = "Mythic", v = 175000, sv = 1000000 },
+	["LargeClockman"] = { n = "Large Clockman", r = "Mythic", v = 125000, sv = 100000000 },
+	["ScientistClockman"] = { n = "Scientist Clockman", r = "Mythic", v = 125000, sv = 0 },
+	["HealerTVWoman"] = { n = "Healer TV Woman", r = "Mythic", v = 100000, sv = 0 },
+	["LargeFireworkCameraman"] = { n = "Large Firework Cameraman", r = "Mythic", v = 100000, sv = 0 },
+	["ScientistDrillman"] = { n = "Scientist Drillman", r = "Mythic", v = 100000, sv = 3000000 },
+	["TitanBoomboxMan"] = { n = "Titan Boombox Man", r = "Mythic", v = 100000, sv = 200000000 },
+	["VampireCameraman"] = { n = "Vampire Cameraman", r = "Mythic", v = 90000, sv = 9000000 },
+	["GrimReaperman"] = { n = "Grim Reaperman", r = "Mythic", v = 60000, sv = 1000000 },
+	["TitanSigmaMan"] = { n = "Titan Sigma Man", r = "Mythic", v = 50000, sv = 0 },
+	["TurkeyHerderSpeakerman"] = { n = "Turkey Herder Speakerman", r = "Mythic", v = 50000, sv = 400000 },
+	["SantaTVMan"] = { n = "Santa TV Man", r = "Mythic", v = 45000, sv = 40000000 },
+	["CreatorPencilman"] = { n = "Creator Pencilman", r = "Mythic", v = 35000, sv = 8000 },
+	["TitanMotherboard"] = { n = "Titan Motherboard", r = "Mythic", v = 30000, sv = 4000 },
+	["SwatToilet"] = { n = "Swat Toilet", r = "Mythic", v = 27500, sv = 3500000 },
+	["CarrotFarmerBunnyman"] = { n = "Carrot Farmer Bunnyman", r = "Mythic", v = 25000, sv = 175000 },
+	["AssassinDrillman"] = { n = "Assassin Drillman", r = "Mythic", v = 15000, sv = 75000 },
+	["ClockClockman"] = { n = "Clock Clockman", r = "Mythic", v = 15000, sv = 100000 },
+	["KneeSurgeryClockman"] = { n = "Knee Surgery Clockman", r = "Mythic", v = 15000, sv = 125000 },
+	["MageCameraman"] = { n = "Mage Cameraman", r = "Mythic", v = 15000, sv = 3500 },
+	["CameraCornucopia"] = { n = "Camera Cornucopia", r = "Mythic", v = 12500, sv = 112500 },
+	["TorchTVMan"] = { n = "Torch TV Man", r = "Mythic", v = 12000, sv = 2000000 },
+	["BarbarianLargeTVMan"] = { n = "Barbarian Large TV Man", r = "Mythic", v = 10000, sv = 37500 },
+	["FrozenSpeakerman"] = { n = "Frozen Speakerman", r = "Mythic", v = 10000, sv = 100000 },
+	["RamenChefTVMan"] = { n = "Ramen Chef TV Man", r = "Mythic", v = 10000, sv = 1600 },
+	["SinisterTitanTVMan"] = { n = "Sinister Titan TV Man", r = "Mythic", v = 10000, sv = 0 },
+	["TitanSandMan"] = { n = "Titan Sand Man", r = "Mythic", v = 10000, sv = 0 },
+	["BaldToilet"] = { n = "Bald Toilet", r = "Mythic", v = 8000, sv = 9500 },
+	["CheeseDrillman"] = { n = "Cheese Drillman", r = "Mythic", v = 8000, sv = 2000 },
+	["MilitaryMutantToiletGirl"] = { n = "Military Mutant Toilet Girl", r = "Mythic", v = 7500, sv = 87500 },
+	["TitanHeartMan"] = { n = "Titan Heart Man", r = "Mythic", v = 7500, sv = 100000 },
+	["HeartbrokenTVMan"] = { n = "Heartbroken TV Man", r = "Mythic", v = 7000, sv = 1000 },
+	["BladestormBrute"] = { n = "Bladestorm Brute", r = "Mythic", v = 5000, sv = 150000 },
+	["CloneTitanSpeakerman"] = { n = "Clone Titan Speakerman", r = "Mythic", v = 5000, sv = 500000 },
+	["TitanSnowman"] = { n = "Titan Snowman", r = "Mythic", v = 5000, sv = 50000 },
+	["TitanCinemaman"] = { n = "Titan Cinemaman", r = "Mythic", v = 3000, sv = 225000 },
+	["ArachnidMilitantToilet"] = { n = "Arachnid Militant Toilet", r = "Mythic", v = 2500, sv = 75000 },
+	["BuffMutantToilet"] = { n = "Buff Mutant Toilet", r = "Mythic", v = 2500, sv = 75000 },
+	["FutureLargeClockman"] = { n = "Future Large Clockman", r = "Mythic", v = 2500, sv = 2500000 },
+	["GuardianClockman"] = { n = "Guardian Clockman", r = "Mythic", v = 2500, sv = 0 },
+	["KnifeUpgradedTitanSpeakerman"] = { n = "Knife Upgraded Titan Speakerman", r = "Mythic", v = 2500, sv = 87500 },
+	["LargeLaserCameraman"] = { n = "Large Laser Cameraman", r = "Mythic", v = 2500, sv = 87500 },
+	["ShadowTVMan"] = { n = "Shadow TV Man", r = "Mythic", v = 2500, sv = 75000 },
+	["SniperCameraman"] = { n = "Sniper Cameraman", r = "Mythic", v = 2500, sv = 75000 },
+	["SwordClockman"] = { n = "Sword Clockman", r = "Mythic", v = 2500, sv = 100000 },
+	["TitanBunnyCameraman"] = { n = "Titan Bunny Cameraman", r = "Mythic", v = 2500, sv = 0 },
+	["UpgradedCamerawoman"] = { n = "Upgraded Camerawoman", r = "Mythic", v = 2500, sv = 75000 },
+	["UpgradedTitanCameraman"] = { n = "Upgraded Titan Cameraman", r = "Mythic", v = 2500, sv = 125000 },
+	["ArmoredDrillman"] = { n = "Armored Drillman", r = "Mythic", v = 2000, sv = 80000 },
+	["LaserPlungerwoman"] = { n = "Laser Plungerwoman", r = "Mythic", v = 2000, sv = 10000 },
+	["SmoothToilet"] = { n = "Smooth Toilet", r = "Mythic", v = 2000, sv = 75000 },
+	["UpgradedTitanSpeakerman"] = { n = "Upgraded Titan Speakerman", r = "Mythic", v = 2000, sv = 112500 },
+	["AstroGunCameraman"] = { n = "Astro Gun Cameraman", r = "Mythic", v = 1750, sv = 75000 },
+	["GlitchCameraman"] = { n = "Glitch Cameraman", r = "Mythic", v = 1750, sv = 0 },
+	["KatanaSpeakerwoman"] = { n = "Katana Speakerwoman", r = "Mythic", v = 1750, sv = 75000 },
+	["MaceCamerawoman"] = { n = "Mace Camerawoman", r = "Mythic", v = 1750, sv = 75000 },
+	["RedLaserCameraman"] = { n = "Red Laser Cameraman", r = "Mythic", v = 1750, sv = 75000 },
+	["UpgradedMechCameraman"] = { n = "Upgraded Mech Cameraman", r = "Mythic", v = 1750, sv = 75000 },
+	["MutantToiletUnit"] = { n = "Mutant Toilet", r = "Mythic", v = 1250, sv = 75000 },
+	["EggLauncherCameraman"] = { n = "Egg Launcher Cameraman", r = "Mythic", v = 1000, sv = 3000000 },
+	["ShotgunCameraman"] = { n = "Shotgun Cameraman", r = "Mythic", v = 1000, sv = 62500 },
+	["StarfallTVMan"] = { n = "Starfall TV Man", r = "Mythic", v = 1000, sv = 37500 },
+	["StriderToiletUnit"] = { n = "Strider Toilet", r = "Mythic", v = 1000, sv = 17500 },
+	["Terrance"] = { n = "Terrance", r = "Mythic", v = 1000, sv = 12500 },
+	["FuturisticJuggernaut"] = { n = "Futuristic Juggernaut", r = "Mythic", v = 500, sv = 1500 },
+	["Z1MPCameraman"] = { n = "Z1MP Cameraman", r = "Mythic", v = 400, sv = 7600 },
+	["HeadlessCamerawoman"] = { n = "Headless Camerawoman", r = "Mythic", v = 300, sv = 5400 },
+	["AmericanSpeakerman"] = { n = "American Speakerman", r = "Mythic", v = 150, sv = 25000 },
+	["MafiaMutant"] = { n = "Mafia Mutant", r = "Mythic", v = 100, sv = 2000 },
+	["BubbleBlasterTVMan"] = { n = "Bubble Blaster TV Man", r = "Mythic", v = 10, sv = 800 },
+	["PlumberCameraman"] = { n = "Plumber Cameraman", r = "Mythic", v = 5, sv = 1000 },
+	["CameraDropship"] = { n = "Camera Dropship", r = "Mythic", v = 0, sv = 0 },
+	["CoalCameraman"] = { n = "Coal Cameraman", r = "Mythic", v = 0, sv = 0 },
+	["ElectricTVMan"] = { n = "Electric TV Man", r = "Mythic", v = 0, sv = 0 },
+	["FrostedClockGearling"] = { n = "Frosted Clock Gearling", r = "Mythic", v = 0, sv = 0 },
+	["GlitchedTVMan"] = { n = "Glitched TV Man", r = "Mythic", v = 0, sv = 0 },
+	["HazmatOperator"] = { n = "Hazmat Operator", r = "Mythic", v = 0, sv = 0 },
+	["HeadlessTVMan"] = { n = "Headless TV Man", r = "Mythic", v = 0, sv = 0 },
+	["IrradiatedCameraman"] = { n = "Irradiated Cameraman", r = "Mythic", v = 0, sv = 0 },
+	["MobBossToilet"] = { n = "Mob Boss Toilet", r = "Mythic", v = 0, sv = 0 },
+	["ProcessorCameraman"] = { n = "Processor Cameraman", r = "Mythic", v = 0, sv = 0 },
+	["ShellSpeakerman"] = { n = "Shell Speakerman", r = "Mythic", v = 0, sv = 0 },
+	["SnowboardCameraman"] = { n = "Snowboard Cameraman", r = "Mythic", v = 0, sv = 0 },
+	["TimewornClockWatcher"] = { n = "Timeworn Clock Watcher", r = "Mythic", v = 0, sv = 0 },
+	["TitanRainbowClockman"] = { n = "Titan Rainbow Clockman", r = "Mythic", v = 0, sv = 0 },
+	["SandIsles_Sandcastle"] = { n = "Titan Sand Man's Hideout", r = "Mythic", v = 0, sv = 0 },
+	["TracksuitCameraman"] = { n = "Tracksuit Cameraman", r = "Mythic", v = 0, sv = 0 },
+	["ChristmasTreeMan"] = { n = "Tree Large Cameraman", r = "Mythic", v = 0, sv = 0 },
+	["TVHenchman"] = { n = "TV Henchman", r = "Mythic", v = 0, sv = 0 },
+	["WinterSniperCameraman"] = { n = "Winter Sniper Cameraman", r = "Mythic", v = 0, sv = 0 },
+	["WreathCamerawoman"] = { n = "Wreath Camerawoman", r = "Mythic", v = 0, sv = 0 },
+	["ZombieToilet"] = { n = "Zombie Toilet", r = "Mythic", v = 0, sv = 0 },
+	["SpeakerVan"] = { n = "Speaker Van", r = "Legendary", v = 500000, sv = 0 },
+	["LifeguardSpeakerman"] = { n = "Lifeguard Speakerman", r = "Legendary", v = 200000, sv = 0 },
+	["SinisterCameraman"] = { n = "Sinister Cameraman", r = "Legendary", v = 62500, sv = 0 },
+	["RobotCameraman"] = { n = "Robot Cameraman", r = "Legendary", v = 35000, sv = 4500000 },
+	["LuckyCameraman"] = { n = "Lucky Cameraman", r = "Legendary", v = 20000, sv = 400000 },
+	["CupidCamerawoman"] = { n = "Cupid Camerawoman", r = "Legendary", v = 15000, sv = 80000000 },
+	["DrillHelicopter"] = { n = "Drill Helicopter", r = "Legendary", v = 15000, sv = 450000 },
+	["HunterCameraman"] = { n = "Hunter Cameraman", r = "Legendary", v = 15000, sv = 0 },
+	["PencilHelicopter"] = { n = "Pencil Helicopter", r = "Legendary", v = 15000, sv = 0 },
+	["ScarecrowCameraman"] = { n = "Scarecrow Cameraman", r = "Legendary", v = 12500, sv = 5000 },
+	["CoconutCameraman"] = { n = "Coconut Cameraman", r = "Legendary", v = 10000, sv = 100000 },
+	["EvilTvMan"] = { n = "Evil TV Man", r = "Legendary", v = 10000, sv = 37500 },
+	["FrostDJSpeakerman"] = { n = "Frost DJ Speakerman", r = "Legendary", v = 10000, sv = 0 },
+	["InfluencerCameraman"] = { n = "Influencer Cameraman", r = "Legendary", v = 10000, sv = 75000 },
+	["LeprechaunCameraman"] = { n = "Leprechaun Cameraman", r = "Legendary", v = 10000, sv = 0 },
+	["MewingTVMan"] = { n = "Mewing TV Man", r = "Legendary", v = 10000, sv = 9223372036854776000 },
+	["SurferTVMan"] = { n = "Surfer TV Man", r = "Legendary", v = 10000, sv = 0 },
+	["TurkeyClockman"] = { n = "Turkey Clockman", r = "Legendary", v = 10000, sv = 3000 },
+	["ClockSpider"] = { n = "Clock Spider", r = "Legendary", v = 9000, sv = 0 },
+	["SkeletonCameraman"] = { n = "Skeleton Cameraman", r = "Legendary", v = 9000, sv = 3000 },
+	["SandWizardCameraman"] = { n = "Sand Wizard Cameraman", r = "Legendary", v = 8000, sv = 0 },
+	["LargeTurkeySpeakerman"] = { n = "Large Turkey Speakerman", r = "Legendary", v = 7500, sv = 0 },
+	["DarkDrillman"] = { n = "Dark Drillman", r = "Legendary", v = 7000, sv = 5000 },
+	["SeagullCameraman"] = { n = "Seagull Cameraman", r = "Legendary", v = 6000, sv = 100000 },
+	["AlarmClockman"] = { n = "Alarm Clockman", r = "Legendary", v = 5000, sv = 225000 },
+	["LargeBunnyman"] = { n = "Large Bunnyman", r = "Legendary", v = 5000, sv = 100000 },
+	["MysticalCamerawoman"] = { n = "Mystical Camerawoman", r = "Legendary", v = 4000, sv = 1000 },
+	["ElfCamerawoman"] = { n = "Elf Camerawoman", r = "Legendary", v = 1500, sv = 200000 },
+	["ToyClockman"] = { n = "Toy Clockman", r = "Legendary", v = 1500, sv = 3000 },
+	["TitanTVMan"] = { n = "Titan TV Man", r = "Legendary", v = 1200, sv = 2000 },
+	["ClassicCameraman"] = { n = "Classic Cameraman", r = "Legendary", v = 1000, sv = 0 },
+	["CorporalDrillman"] = { n = "Corporal Drillman", r = "Legendary", v = 1000, sv = 3000 },
+	["DJToilet"] = { n = "DJ Toilet", r = "Legendary", v = 1000, sv = 1000 },
+	["PresentSpeakerman"] = { n = "Present Speakerman", r = "Legendary", v = 1000, sv = 3000 },
+	["TitanSpeakerman"] = { n = "Titan Speakerman", r = "Legendary", v = 1000, sv = 2000 },
+	["FutureCameraman"] = { n = "Future Cameraman", r = "Legendary", v = 500, sv = 5000 },
+	["RocketLauncherToiletUnit"] = { n = "Rocket Launcher Toilet", r = "Legendary", v = 500, sv = 20 },
+	["FestiveSpeakerman"] = { n = "Festive Speakerman", r = "Legendary", v = 375, sv = 2000 },
+	["SandshieldSoldier"] = { n = "Sandshield Soldier", r = "Legendary", v = 300, sv = 5000 },
+	["AirplaneToiletUnit"] = { n = "Airplane Toilet", r = "Legendary", v = 200, sv = 5000 },
+	["CameramanCar"] = { n = "Cameraman Car", r = "Legendary", v = 200, sv = 500 },
+	["UpgradedMafiaToilet"] = { n = "Upgraded Mafia Toilet", r = "Legendary", v = 200, sv = 500 },
+	["DualBatSpeakerman"] = { n = "Dual Bat Speakerman", r = "Legendary", v = 150, sv = 2000 },
+	["MechCameraman"] = { n = "Mech Cameraman", r = "Legendary", v = 120, sv = 2000 },
+	["SpeakerLargeTVMan"] = { n = "Speaker Large TV Man", r = "Legendary", v = 120, sv = 2000 },
+	["SpearSpeakerman"] = { n = "Spear Speakerman", r = "Legendary", v = 120, sv = 2000 },
+	["DancingSpeakerwoman"] = { n = "Dancing Speakerwoman", r = "Legendary", v = 100, sv = 2000 },
+	["DarkSpeakerman"] = { n = "Dark Speakerman", r = "Legendary", v = 100, sv = 2000 },
+	["JetpackSpeakerman"] = { n = "Jetpack Speakerman", r = "Legendary", v = 100, sv = 2000 },
+	["LaserCameramanCar"] = { n = "Laser Cameraman Car", r = "Legendary", v = 100, sv = 2000 },
+	["LaserGunCameraman"] = { n = "Laser Gun Cameraman", r = "Legendary", v = 100, sv = 2000 },
+	["MinigunCamerawoman"] = { n = "Minigun Camerawoman", r = "Legendary", v = 100, sv = 2000 },
+	["SecretAgent"] = { n = "Secret Agent", r = "Legendary", v = 100, sv = 2000 },
+	["StopwatchCameraman"] = { n = "Stopwatch Cameraman", r = "Legendary", v = 100, sv = 100 },
+	["TeddyBearSpeakerman"] = { n = "Teddy Bear Speakerman", r = "Legendary", v = 100, sv = 3000 },
+	["NinjaCameraman"] = { n = "Ninja Cameraman", r = "Legendary", v = 80, sv = 2000 },
+	["CarrotCameraman"] = { n = "Carrot Cameraman", r = "Legendary", v = 50, sv = 200 },
+	["ChariotCameraman"] = { n = "Chariot Cameraman", r = "Legendary", v = 50, sv = 200 },
+	["UpgradedToiletScientist"] = { n = "Upgraded Toilet Scientist", r = "Legendary", v = 20, sv = 5000 },
+	["DualBladeBunnyman"] = { n = "Dual Blade Bunnyman", r = "Legendary", v = 10, sv = 0 },
+	["HourglassSpeakerman"] = { n = "Hourglass Speakerman", r = "Legendary", v = 1, sv = 30 },
+	["TranslatorCameraman"] = { n = "Translator Cameraman", r = "Legendary", v = 1, sv = 100 },
+	["BurgalarTVMan"] = { n = "Burgalar TV Man", r = "Legendary", v = 0, sv = 0 },
+	["BuzzsawSkibidiMutant"] = { n = "Buzzsaw Skibidi Mutant", r = "Legendary", v = 0, sv = 0 },
+	["CameraHenchman"] = { n = "Camera Henchman", r = "Legendary", v = 0, sv = 0 },
+	["ChristmasLightsSpeakerman"] = { n = "Christmas Lights Speakerman", r = "Legendary", v = 0, sv = 0 },
+	["DarkTVMan"] = { n = "Dark TV Man", r = "Legendary", v = 0, sv = 0 },
+	["Henry"] = { n = "Henry", r = "Legendary", v = 0, sv = 0 },
+	["PotOGoldCameraman"] = { n = "Pot O' Gold Cameraman", r = "Legendary", v = 0, sv = 0 },
+	["QTX6700Speakerman"] = { n = "QTX 6700 Speakerman", r = "Legendary", v = 0, sv = 0 },
+	["SamuraiTVMan"] = { n = "Samurai TV Man", r = "Legendary", v = 0, sv = 0 },
+	["SpeakerShip"] = { n = "Speaker Ship", r = "Legendary", v = 0, sv = 0 },
+	["SpeedySpeakerman"] = { n = "Speedy Speakerman", r = "Legendary", v = 0, sv = 0 },
+	["StockingSpeakerman"] = { n = "Stocking Speakerman", r = "Legendary", v = 0, sv = 0 },
+	["DetectiveCameraman"] = { n = "Detective Cameraman", r = "Epic", v = 15000, sv = 500000 },
+	["PumpkinFarmer"] = { n = "Pumpkin Farmer", r = "Epic", v = 10000, sv = 0 },
+	["PilgrimCameraman"] = { n = "Pilgrim Cameraman", r = "Epic", v = 7500, sv = 45000 },
+	["PencilMech"] = { n = "Pencil Mech", r = "Epic", v = 7000, sv = 200000 },
+	["TurkeyCameraman"] = { n = "Turkey Cameraman", r = "Epic", v = 5000, sv = 0 },
+	["VolleyballSpeakerman"] = { n = "Volleyball Speakerman", r = "Epic", v = 4500, sv = 0 },
+	["BombClockman"] = { n = "Bomb Clockman", r = "Epic", v = 2000, sv = 30000 },
+	["HotCocoaSpeakerwoman"] = { n = "Hot Cocoa Speakerwoman", r = "Epic", v = 1250, sv = 12500 },
+	["EasterSpeakerman"] = { n = "Easter Speakerman", r = "Epic", v = 1000, sv = 87500 },
+	["MicrowaveMan"] = { n = "Microwave Man", r = "Epic", v = 1000, sv = 0 },
+	["ComputerSpeakerman"] = { n = "Computer Speakerman", r = "Epic", v = 500, sv = 50000 },
+	["IceCreamSpeakerman"] = { n = "Ice Cream Speakerman", r = "Epic", v = 500, sv = 30000 },
+	["AlphaSpeakerman"] = { n = "Alpha Speakerman", r = "Epic", v = 300, sv = 100 },
+	["BeachCameraman"] = { n = "Beach Cameraman", r = "Epic", v = 300, sv = 0 },
+	["ReindeerSpeakerman"] = { n = "Reindeer Speakerman", r = "Epic", v = 300, sv = 150000 },
+	["HeadlessSpeakerman"] = { n = "Headless Speakerman", r = "Epic", v = 250, sv = 1000 },
+	["MagicianSpeakerman"] = { n = "Magician Speakerman", r = "Epic", v = 120, sv = 1000 },
+	["CameraHelicopter"] = { n = "Camera Helicopter", r = "Epic", v = 100, sv = 100 },
+	["FlamethrowerToiletUnit"] = { n = "Flamethrower Toilet", r = "Epic", v = 100, sv = 25 },
+	["BatSpeakerman"] = { n = "Bat Speakerman", r = "Epic", v = 70, sv = 50 },
+	["TurkeyDrillman"] = { n = "Turkey Drillman", r = "Epic", v = 70, sv = 10000 },
+	["MedicCameraman"] = { n = "Medic Cameraman", r = "Epic", v = 60, sv = 50 },
+	["CameraAttackHelicopter"] = { n = "Camera Attack Helicopter", r = "Epic", v = 50, sv = 50 },
+	["CandyCaneCameraman"] = { n = "Candy Cane Cameraman", r = "Epic", v = 50, sv = 5000 },
+	["ChocolateCameraman"] = { n = "Chocolate Cameraman", r = "Epic", v = 50, sv = 25000 },
+	["PineappleSpeakerman"] = { n = "Pineapple Speakerman", r = "Epic", v = 50, sv = 55000 },
+	["CatToilet"] = { n = "Cat Toilet", r = "Epic", v = 30, sv = 20 },
+	["CuckooClockman"] = { n = "Cuckoo Clockman", r = "Epic", v = 30, sv = 75000 },
+	["LargeDrillman"] = { n = "Large Drillman", r = "Epic", v = 20, sv = 500 },
+	["LayeredDrillman"] = { n = "Layered Drillman", r = "Epic", v = 20, sv = 25000 },
+	["LargeCameraman"] = { n = "Large Cameraman", r = "Epic", v = 10, sv = 50 },
+	["LargeTVMan"] = { n = "Large TV Man", r = "Epic", v = 5, sv = 50 },
+	["OrbitalCamera"] = { n = "Orbital Camera", r = "Epic", v = 3, sv = 10 },
+	["RocketCameraman"] = { n = "Rocket Cameraman", r = "Epic", v = 3, sv = 50 },
+	["CalendarSpeakerman"] = { n = "Calendar Speakerman", r = "Epic", v = 1, sv = 10 },
+	["GladiatorSpeakerman"] = { n = "Gladiator Speakerman", r = "Epic", v = 1, sv = 500 },
+	["DarkCamerawoman"] = { n = "Surveillance Camerawoman", r = "Epic", v = 1, sv = 50 },
+	["BunnyRiderSpeakerman"] = { n = "Bunny Rider Speakerman", r = "Epic", v = 0, sv = 0 },
+	["ChaoticCameraman"] = { n = "Chaotic Cameraman", r = "Epic", v = 0, sv = 0 },
+	["EscortTVMan"] = { n = "Escort TV Man", r = "Epic", v = 0, sv = 0 },
+	["John"] = { n = "John", r = "Epic", v = 0, sv = 0 },
+	["JollyCameraman"] = { n = "Jolly Cameraman", r = "Epic", v = 0, sv = 0 },
+	["RobberCameraman"] = { n = "Robber Cameraman", r = "Epic", v = 0, sv = 0 },
+	["ShamrockShieldSpeakerman"] = { n = "Shamrock Shield Speakerman", r = "Epic", v = 0, sv = 0 },
+	["SpeakerHenchman"] = { n = "Speaker Henchman", r = "Epic", v = 0, sv = 0 },
+	["SushiSpeakerman"] = { n = "Sushi Speakerman", r = "Epic", v = 0, sv = 0 },
+	["SpeakerwomansRoseFarm"] = { n = "Speakerwoman's Rose Farm", r = "Rare", v = 5000, sv = 1000000 },
+	["MonsterSpeakerman"] = { n = "Monster Speakerman", r = "Rare", v = 2000, sv = 1750000 },
+	["TurkeySpeakerman"] = { n = "Turkey Speakerman", r = "Rare", v = 2000, sv = 1000000 },
+	["CandyLauncherSpeakerman"] = { n = "Candy Launcher Speakerman", r = "Rare", v = 1000, sv = 400000 },
+	["FireworkCameraman"] = { n = "Firework Cameraman", r = "Rare", v = 500, sv = 100000 },
+	["PendulumClockman"] = { n = "Pendulum Clockman", r = "Rare", v = 500, sv = 62500 },
+	["ScarfTVMan"] = { n = "Scarf TV Man", r = "Rare", v = 500, sv = 1000 },
+	["OhioCameraman"] = { n = "Ohio Cameraman", r = "Rare", v = 67, sv = 0 },
+	["SpeakerHelicopter"] = { n = "Speaker Helicopter", r = "Rare", v = 50, sv = 10 },
+	["DarkBlueSuitCameraman"] = { n = "Dark Blue Suit Cameraman", r = "Rare", v = 43, sv = 600 },
+	["GunPencilman"] = { n = "Gun Pencilman", r = "Rare", v = 5, sv = 25000 },
+	["ScientistToiletUnit"] = { n = "Scientist Toilet", r = "Rare", v = 5, sv = 10 },
+	["TurkeyTVMan"] = { n = "Turkey TV Man", r = "Rare", v = 5, sv = 10000 },
+	["UpgradedRefinedDrillman"] = { n = "Upgraded Refined Drillman", r = "Rare", v = 5, sv = 25000 },
+	["MafiaToiletUnit"] = { n = "Mafia Toilet", r = "Rare", v = 3, sv = 5000 },
+	["BrownSuitCameraman"] = { n = "Brown Suit Cameraman", r = "Rare", v = 1, sv = 10 },
+	["LargeSpeakerman"] = { n = "Large Speakerman", r = "Rare", v = 1, sv = 10 },
+	["SunglassesSpeakerman"] = { n = "Sunglasses Speakerman", r = "Rare", v = 1, sv = 0 },
+	["ThumbUpSpeakerMan"] = { n = "Thumbs Up Speaker Man", r = "Rare", v = 1, sv = 10 },
+	["TVMan"] = { n = "TV Man", r = "Rare", v = 1, sv = 0 },
+	["PieSpeakerman"] = { n = "Pie Speakerman", r = "Rare", v = 0, sv = 0 },
+	["UnstableSpeakerman"] = { n = "Unstable Speakerman", r = "Rare", v = 0, sv = 0 },
+	["SneakySpeakerman"] = { n = "Sneaky Speakerman", r = "Uncommon", v = 5000, sv = 0 },
+	["ScarySpeakerman"] = { n = "Scary Speakerman", r = "Uncommon", v = 1000, sv = 1500000 },
+	["SparklerCameraman"] = { n = "Sparkler Cameraman", r = "Uncommon", v = 1000, sv = 50000 },
+	["TrickorTreatCameraman"] = { n = "Trick or Treat Cameraman", r = "Uncommon", v = 1000, sv = 40000 },
+	["LuckySpeakerman"] = { n = "Lucky Speakerman", r = "Uncommon", v = 500, sv = 100000 },
+	["LargeHeartSpeakerman"] = { n = "Large Heart Speakerman", r = "Uncommon", v = 200, sv = 125000 },
+	["CamoToiletUnit"] = { n = "Camo Toilet", r = "Uncommon", v = 3, sv = 0 },
+	["RefinedDrillman"] = { n = "Refined Drillman", r = "Uncommon", v = 3, sv = 20000 },
+	["Cameraman"] = { n = "Cameraman", r = "Uncommon", v = 1, sv = 15 },
+	["CarSpeakerman"] = { n = "Car Speakerman", r = "Uncommon", v = 1, sv = 15 },
+	["Pencilman"] = { n = "Pencilman", r = "Uncommon", v = 1, sv = 20000 },
+	["Speakerman"] = { n = "Speakerman", r = "Basic", v = 500000, sv = 0 },
+	["Drillman"] = { n = "Drillman", r = "Basic", v = 10000, sv = 25000 },
+	["EvilSpeakerman"] = { n = "Evil Speakerman", r = "Basic", v = 20, sv = 10000 },
+	["ToiletUnit"] = { n = "Toilet", r = "Basic", v = 5, sv = 25000 },
+	["Camerawoman"] = { n = "Camerawoman", r = "Basic", v = 1, sv = 15 },
+}
+
+local function formatComma(n: number): string
+	local v = math.floor(tonumber(n) or 0)
+	local s = tostring(math.abs(v))
+	while true do
+		local nextS, k = s:gsub("^(%d+)(%d%d%d)", "%1,%2")
+		s = nextS
+		if k == 0 then break end
+	end
+	return (v < 0 and "-" or "") .. s
+end
+
+local function formatCompact(n: number): string
+	local v = tonumber(n) or 0
+	local a = math.abs(v)
+	local p = v < 0 and "-" or ""
+	if a >= 1e9 then return string.format("%s%.2fB", p, a / 1e9):gsub("%.00B$", "B") end
+	if a >= 1e6 then return string.format("%s%.2fM", p, a / 1e6):gsub("%.00M$", "M") end
+	if a >= 1e3 then return string.format("%s%.1fK", p, a / 1e3):gsub("%.0K$", "K") end
+	return tostring(math.floor(v))
+end
+
+local S = {
+	ready = false,
+	running = false,
+	atBooth = false,
+	boothTriggeredThisVisit = false,
+	network = nil :: any,
+	inventory = nil :: any,
+	replica = nil :: any,
+	framework = nil :: any,
+	patchOk = false,
+	origFire = nil :: any,
+	origInvoke = nil :: any,
+	hopping = false,
+	failedJobIds = {} :: { [string]: boolean },
+	uiStatus = "Idle",
+	startGems = nil :: number?,
+	currentGems = 0,
+	sessionEarned = 0,
+	startCoins = nil :: number?,
+	currentCoins = 0,
+	coinsEarned = 0,
+	trashSoldCount = 0,
+	listedCount = 0,
+	listedMaxSlots = 10,
+	listedValueSum = 0,
+	lastTrashCount = 0,
+	lastSellCount = 0,
+	cachedMpGui = nil :: ScreenGui?,
+	cachedSlotLabel = nil :: TextLabel?,
+	lastFullGuiScanAt = 0,
+	logs = {} :: { string },
+}
+
+local updateUI: (() -> ())? = nil
+local function logMsg(msg: string)
+	local ts = os.date("%H:%M:%S")
+	table.insert(S.logs, 1, string.format("[%s] %s", tostring(ts), msg))
+	while #S.logs > 40 do table.remove(S.logs) end
+	if updateUI then pcall(updateUI) end
+end
+
+local function saveLearnedSpec()
+	if type(writefile) ~= "function" then return end
+	pcall(function()
+		local data = HttpService:JSONEncode({
+			multiplier = CONFIG.PriceMultiplier,
+			priceMode = CONFIG.PriceMode,
+			minPrice = CONFIG.MinPrice,
+			mode = CONFIG.Mode,
+			sellTrash = CONFIG.SellTrashForCoins,
+			autoAtBooth = CONFIG.AutoTriggerAtBooth,
+			autoHop = CONFIG.AutoHopEnabled,
+		})
+		writefile(CONFIG.SaveFile, data)
+	end)
+end
+
+local function loadSavedConfig()
+	if type(readfile) ~= "function" or type(isfile) ~= "function" then return end
+	pcall(function()
+		if not isfile(CONFIG.SaveFile) then return end
+		local raw = readfile(CONFIG.SaveFile)
+		local dec = HttpService:JSONDecode(raw)
+		if type(dec) == "table" then
+			if tonumber(dec.multiplier) then CONFIG.PriceMultiplier = math.clamp(tonumber(dec.multiplier) :: number, 0.5, 1.2) end
+			if dec.priceMode == "beat_lowest" or dec.priceMode == "market" then CONFIG.PriceMode = dec.priceMode end
+			if tonumber(dec.minPrice) then CONFIG.MinPrice = math.max(1, math.floor(tonumber(dec.minPrice) :: number)) end
+			if dec.mode == "booth" or dec.mode == "auction" then CONFIG.Mode = dec.mode end
+			if type(dec.sellTrash) == "boolean" then CONFIG.SellTrashForCoins = dec.sellTrash end
+			if type(dec.autoAtBooth) == "boolean" then CONFIG.AutoTriggerAtBooth = dec.autoAtBooth end
+			if type(dec.autoHop) == "boolean" then CONFIG.AutoHopEnabled = dec.autoHop end
+		end
+	end)
+end
+
+-- Anti-kick IsVaild upvalue guard matching MultiboxFramework.Network
+local function patchNetworkIsValid(network: any): (boolean, string)
+	local dbg = type(debug) == "table" and debug or nil
+	local fnSet = (type(setupvalue) == "function" and setupvalue) or (dbg and dbg.setupvalue)
+	local fnGet = (type(getupvalue) == "function" and getupvalue) or (dbg and dbg.getupvalue)
+	local fnGetAll = (type(getupvalues) == "function" and getupvalues) or (dbg and dbg.getupvalues)
+	local fnConsts = (type(getconstants) == "function" and getconstants) or (dbg and dbg.getconstants)
+	if not fnSet or not fnConsts then
+		return false, "missing debug upvalue/constant APIs"
+	end
+
+	local passFn = (type(ENV) == "table" and type(ENV.TTD_ISVALID_PASS) == "function" and ENV.TTD_ISVALID_PASS)
+		or function() return true end
+	if type(ENV) == "table" then ENV.TTD_ISVALID_PASS = passFn end
+
+	local function isIsValid(fn: any): boolean
+		if type(fn) ~= "function" then return false end
+		local okc, cs = pcall(fnConsts, fn)
+		if not okc or type(cs) ~= "table" then return false end
+		local set = {}
+		for _, c in pairs(cs) do
+			if type(c) == "string" then set[c] = true end
+		end
+		return set["IsServer"] == true and set["settings"] == true and set["pcall"] == true
+	end
+
+	local function patchFn(fn: any, label: string): (boolean, string)
+		if type(fn) ~= "function" then return false, label .. " missing" end
+		local idx = 1
+		if fnGetAll then
+			local okU, ups = pcall(fnGetAll, fn)
+			if okU and type(ups) == "table" then
+				for i, u in pairs(ups) do
+					if type(i) == "number" and (u == passFn or isIsValid(u)) then
+						idx = i
+						break
+					end
+				end
+			end
+		elseif fnGet then
+			for i = 1, 20 do
+				local ok, u = pcall(fnGet, fn, i)
+				if not ok then break end
+				if u == passFn or isIsValid(u) then idx = i break end
+			end
+		end
+		local okS, errS = pcall(fnSet, fn, idx, passFn)
+		if not okS then return false, label .. ": " .. tostring(errS) end
+		return true, label .. ":ok"
+	end
+
+	local ok1, d1 = patchFn(network.Fire, "Fire")
+	local ok2, d2 = patchFn(network.InvokeWithOptions, "Invoke")
+	return (ok1 and ok2), d1 .. " " .. d2
+end
+
+local function connectFramework(): boolean
+	local fwObj = ReplicatedStorage:WaitForChild("MultiboxFramework", 25)
+	if not fwObj then
+		logMsg("MultiboxFramework not found")
+		return false
+	end
+	local fw = require(fwObj) :: any
+	local t0 = os.clock()
+	while not fw.Loaded and os.clock() - t0 < 25 and not RUN.cancelled do
+		task.wait(0.1)
+	end
+	if not fw.Loaded then
+		logMsg("MultiboxFramework failed to finish loading")
+		return false
+	end
+
+	local network = fw:WaitForModule("Network")
+	local inventory = fw:WaitForModule("Inventory")
+	local dataHandler = fw:WaitForModule("PlrDataHandler")
+	local replica = dataHandler and dataHandler:WaitForLocalDataReplica() or nil
+	if not network or not inventory or not replica then
+		logMsg("Missing Network / Inventory / Replica")
+		return false
+	end
+
+	local patchOk, patchDetail = patchNetworkIsValid(network)
+	S.framework = fw
+	S.network = network
+	S.inventory = inventory
+	S.replica = replica
+	S.patchOk = patchOk
+	S.origFire = network.Fire
+	S.origInvoke = network.Invoke
+	S.ready = true
+
+	logMsg("Framework OK | Guard: " .. tostring(patchDetail))
+	return true
+end
+
+local function getReplicaData(): any
+	if not S.replica then return nil end
+	local ok, d = pcall(function() return S.replica:GetData() end)
+	return (ok and type(d) == "table") and d or nil
+end
+
+local function refreshCurrencyStats()
+	local data = getReplicaData()
+	if not data then return end
+	local cur = type(data.Currencies) == "table" and data.Currencies or {}
+	local gems = math.floor(tonumber(cur.Gems) or 0)
+	local coins = math.floor(tonumber(cur.Coins) or 0)
+	if S.startGems == nil then S.startGems = gems end
+	if S.startCoins == nil then S.startCoins = coins end
+	S.currentGems = gems
+	S.currentCoins = coins
+	S.sessionEarned = math.max(0, gems - (S.startGems or gems))
+	S.coinsEarned = math.max(0, coins - (S.startCoins or coins))
+
+	local count, valSum = 0, 0
+	local selling = type(data.MarketplaceUnitsSelling) == "table" and data.MarketplaceUnitsSelling or {}
+	for _, grp in pairs(selling) do
+		if type(grp) == "table" then
+			for _, slot in pairs(grp) do
+				if type(slot) == "table" and (slot.UID ~= nil or slot[2] ~= nil) then
+					count += 1
+					valSum += tonumber(slot[3] or slot.Price) or 0
+				end
+			end
+		end
+	end
+	S.listedCount = count
+	S.listedValueSum = valSum
+end
+
+local function getListedUidSet(data: any): { [any]: boolean }
+	local set = {}
+	local selling = data and data.MarketplaceUnitsSelling
+	if type(selling) ~= "table" then return set end
+	for _, grp in pairs(selling) do
+		if type(grp) == "table" then
+			for _, slot in pairs(grp) do
+				if type(slot) == "table" then
+					local uid = slot[2] or slot.UID
+					if uid ~= nil then set[uid] = true end
+				end
+			end
+		end
+	end
+	return set
+end
+
+local function computeListingPrice(itemId: string, rarity: string, shiny: boolean): (number, number, string)
+	local p = PRICES[itemId]
+	local base = 0
+	local source = "rarity"
+	if p then
+		if shiny and (p.sv or 0) > 0 then
+			base = p.sv
+			source = "shiny_market"
+		elseif (p.v or 0) > 0 then
+			base = shiny and math.floor(p.v * 2.5) or p.v
+			source = shiny and "base_x2.5" or "market"
+		end
+	end
+	if base <= 0 then
+		base = CONFIG.FallbackByRarity[rarity] or 100
+		if shiny then base *= 2 end
+	else
+		source = source
+	end
+	local target = math.floor(base * (tonumber(CONFIG.PriceMultiplier) or 0.95))
+	target = math.max(tonumber(CONFIG.MinPrice) or 100, target)
+	-- Round cleanly so prices look natural (e.g. 14250 -> 14200, >=100k -> nearest 1k)
+	if target >= 1000000 then
+		target = math.floor(target / 10000) * 10000
+	elseif target >= 100000 then
+		target = math.floor(target / 1000) * 1000
+	elseif target >= 1000 then
+		target = math.floor(target / 50) * 50
+	end
+	target = math.max(tonumber(CONFIG.MinPrice) or 100, target)
+	return target, base, source
+end
+
+local function auditInventory(): ({ any }, { any })
+	local data = getReplicaData()
+	if not data or not S.inventory then return {}, {} end
+	local listedUids = getListedUidSet(data)
+	local equippedSet = {}
+	if type(data.EquippedTroopIds) == "table" then
+		for _, v in pairs(data.EquippedTroopIds) do
+			if v ~= nil and v ~= false and v ~= true then equippedSet[v] = true end
+		end
+	end
+
+	local okAll, all = pcall(S.inventory.GetAllCopies, { "Troops" })
+	if not okAll or type(all) ~= "table" then return {}, {} end
+
+	local trashList, sellList = {}, {}
+	local threshold = tonumber(CONFIG.TrashGemThreshold) or 1000
+	for _, row in pairs(all) do
+		if type(row) == "table" then
+			local cat, itemId, uid, copyData = row[1], tostring(row[2] or ""), row[3], row[4]
+			if cat == "Troops" and itemId ~= "" and uid ~= nil and not listedUids[uid] and not CONFIG.IgnoreUnitIds[itemId] then
+				if not (CONFIG.SkipEquipped and equippedSet[uid]) then
+					local locked = type(copyData) == "table" and copyData.Locked == true
+					if not locked then
+						local shiny = type(copyData) == "table" and copyData.Shiny == true
+						local pInfo = PRICES[itemId]
+						local rarity = (pInfo and pInfo.r) or (type(copyData) == "table" and tostring(copyData.Rarity or "Basic")) or "Basic"
+						local name = (pInfo and pInfo.n) or itemId
+						local price, marketBase, src = computeListingPrice(itemId, rarity, shiny)
+						local entry = {
+							uid = uid,
+							category = cat,
+							itemId = itemId,
+							name = name,
+							rarity = rarity,
+							shiny = shiny,
+							price = price,
+							marketBase = marketBase,
+							source = src,
+						}
+						if marketBase < threshold then
+							table.insert(trashList, entry)
+						else
+							local transferable = true
+							if type(S.inventory.CanBeTransferred) == "function" then
+								local okT, resT = pcall(S.inventory.CanBeTransferred, cat, itemId, uid)
+								transferable = okT and resT == true
+							end
+							if transferable then
+								table.insert(sellList, entry)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- Самый дешёвый кал (< 1000 Gems) — самым первым на слив за Coins
+	table.sort(trashList, function(a, b)
+		if a.marketBase ~= b.marketBase then return a.marketBase < b.marketBase end
+		return tostring(a.uid) < tostring(b.uid)
+	end)
+
+	-- Ликвид (>= 1000 Gems) — либо самый дорогой первым, либо по порядку цены
+	table.sort(sellList, function(a, b)
+		if a.price ~= b.price then
+			if CONFIG.SortMode == "cheap_first" then return a.price < b.price end
+			return a.price > b.price
+		end
+		return tostring(a.uid) < tostring(b.uid)
+	end)
+
+	S.lastTrashCount = #trashList
+	S.lastSellCount = #sellList
+	return trashList, sellList
+end
+
+local function collectSellableUnits()
+	local _, sellList = auditInventory()
+	return sellList
+end
+
+local function sellTrashUnitsForCoins(trashList: { any }): number
+	if not CONFIG.SellTrashForCoins or #trashList == 0 or not S.ready or not S.patchOk then
+		return 0
+	end
+	local coinsBefore = S.currentCoins
+	local soldTotal = 0
+	local idx = 1
+	while idx <= #trashList and (S.running or S.atBooth) and not RUN.cancelled do
+		local batchUids = {}
+		local batchEnd = math.min(#trashList, idx + 24)
+		for k = idx, batchEnd do
+			table.insert(batchUids, trashList[k].uid)
+		end
+		local okFire = pcall(S.origFire, "SellTroops", batchUids)
+		if okFire then
+			soldTotal += #batchUids
+			S.trashSoldCount += #batchUids
+		else
+			logMsg("[COINS] SellTroops fire failed")
+			break
+		end
+		idx = batchEnd + 1
+		task.wait(0.45)
+	end
+	task.wait(0.35)
+	refreshCurrencyStats()
+	local gained = math.max(0, S.currentCoins - coinsBefore)
+	if soldTotal > 0 then
+		logMsg(string.format("[COINS] Sold %d trash (<1K Gems) -> +%s Coins!", soldTotal, formatComma(gained)))
+	end
+	return soldTotal
+end
+
+local findMarketplaceGui: () -> (ScreenGui?, GuiObject?, GuiObject?)
+
+local function detectPlayerAtBooth(): (boolean, string)
+	-- Zero-lag check: only inspect already-open Marketplace UI in PlayerGui (never scan Workspace:GetDescendants!)
+	if findMarketplaceGui() ~= nil then
+		return true, "sell_ui_open"
+	end
+	return false, "away"
+end
+
+-- ============================================================================
+-- MARKETPLACE / SELL UNITS UI AUTOMATION (Buy Units / Sell Units / Sell Unit)
+-- ============================================================================
+local function stripRichText(s: any): string
+	return tostring(s or ""):gsub("<[^>]+>", ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function parseNumberAbbrev(raw: any): number?
+	local txt = stripRichText(raw):lower():gsub(",", ""):gsub("%s+", "")
+	if txt == "" or txt == "n/a" or txt:find("none", 1, true) then return nil end
+	local numStr, suf = txt:match("([%d%.]+)([kmb]?)")
+	if not numStr then return nil end
+	local v = tonumber(numStr)
+	if not v then return nil end
+	if suf == "k" then v *= 1e3
+	elseif suf == "m" then v *= 1e6
+	elseif suf == "b" then v *= 1e9
+	end
+	return math.floor(v)
+end
+
+local function isActuallyVisible(obj: Instance?): boolean
+	local cur: Instance? = obj
+	while cur do
+		if cur:IsA("ScreenGui") then
+			return cur.Enabled
+		elseif cur:IsA("GuiObject") then
+			if not cur.Visible then return false end
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function collectButtonsForTarget(obj: Instance, allowAncestor: boolean?): { GuiButton }
+	local list: { GuiButton } = {}
+	local seen: { [Instance]: boolean } = {}
+	local function addBtn(b: Instance?, maxW: number?, maxH: number?)
+		if b and b:IsA("GuiButton") and not seen[b] and isActuallyVisible(b) then
+			local w, h = b.AbsoluteSize.X, b.AbsoluteSize.Y
+			if w >= 20 and h >= 20 and (not maxW or (w <= maxW and h <= maxH)) then
+				seen[b] = true
+				table.insert(list, b)
+			end
+		end
+	end
+	if obj:IsA("GuiButton") then addBtn(obj, 260, 260) end
+	for _, d in ipairs(obj:GetDescendants()) do
+		if d:IsA("GuiButton") then
+			addBtn(d, 260, 260)
+		end
+	end
+	if allowAncestor then
+		local anc = obj:FindFirstAncestorWhichIsA("GuiButton")
+		if anc then addBtn(anc, 360, 180) end
+	end
+	table.sort(list, function(a, b)
+		return (a.AbsoluteSize.X * a.AbsoluteSize.Y) > (b.AbsoluteSize.X * b.AbsoluteSize.Y)
+	end)
+	return list
+end
+
+local function fireConnectionsOnSignal(sig: any, ...)
+	if type(getconnections) ~= "function" or not sig then return false end
+	local okG, conns = pcall(getconnections, sig)
+	if not okG or type(conns) ~= "table" or #conns == 0 then return false end
+	local fired = false
+	for _, c in ipairs(conns) do
+		local okF = pcall(function(...)
+			if type(c.Fire) == "function" then
+				c:Fire(...)
+				fired = true
+			elseif type(c.Function) == "function" then
+				c.Function(...)
+				fired = true
+			end
+		end, ...)
+		if okF then fired = true end
+	end
+	return fired
+end
+
+local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAncestor: boolean?): boolean
+	if not obj then return false end
+	local btns = collectButtonsForTarget(obj, allowAncestor ~= false)
+	local targetBtn: GuiButton? = btns[1]
+	local cx, cy = 0, 0
+	if targetBtn then
+		cx = targetBtn.AbsolutePosition.X + targetBtn.AbsoluteSize.X * 0.5
+		cy = targetBtn.AbsolutePosition.Y + targetBtn.AbsoluteSize.Y * 0.5
+	elseif obj:IsA("GuiObject") then
+		cx = obj.AbsolutePosition.X + obj.AbsoluteSize.X * 0.5
+		cy = obj.AbsolutePosition.Y + obj.AbsoluteSize.Y * 0.5
+	end
+
+	-- 1. Try GuiService.SelectedObject + Return (KeyCode 13) — verified TTD Marketplace method (never misses or clicks backdrop!)
+	if targetBtn and VirtualInputManager and targetBtn.AbsoluteSize.X > 2 and targetBtn.AbsoluteSize.Y > 2 then
+		local prevSel = targetBtn.Selectable
+		pcall(function() targetBtn.Selectable = true end)
+		pcall(function()
+			GuiService.SelectedObject = targetBtn
+			task.wait(0.06)
+			VirtualInputManager:SendKeyEvent(true, 13, false, game)
+			task.wait(0.06)
+			VirtualInputManager:SendKeyEvent(false, 13, false, game)
+			task.wait(0.05)
+			if GuiService.SelectedObject == targetBtn then
+				GuiService.SelectedObject = nil
+			end
+		end)
+		pcall(function() targetBtn.Selectable = prevSel end)
+		if verifyFn then
+			local t0 = os.clock()
+			while os.clock() - t0 < 0.30 do
+				if verifyFn() then return true end
+				task.wait(0.06)
+			end
+		else
+			return true
+		end
+	end
+
+	-- 2. Fallback: getconnections on GuiButtons (never fire InputBegan on arbitrary backdrop!)
+	if type(getconnections) == "function" then
+		for _, btn in ipairs(btns) do
+			fireConnectionsOnSignal(btn.Activated)
+			fireConnectionsOnSignal(btn.MouseButton1Click)
+			if verifyFn then
+				local t0 = os.clock()
+				while os.clock() - t0 < 0.25 do
+					if verifyFn() then return true end
+					task.wait(0.06)
+				end
+			end
+		end
+		if not verifyFn and #btns > 0 then return true end
+	end
+
+	-- 3. Fallback: firesignal on GuiButtons
+	local okSig = false
+	if type(firesignal) == "function" then
+		for _, btn in ipairs(btns) do
+			pcall(firesignal, btn.Activated)
+			pcall(firesignal, btn.MouseButton1Click)
+			okSig = true
+			if verifyFn then
+				local t0 = os.clock()
+				while os.clock() - t0 < 0.25 do
+					if verifyFn() then return true end
+					task.wait(0.06)
+				end
+			end
+		end
+		if not verifyFn and okSig then return true end
+	end
+	return okSig
+end
+
+local function setBoxText(box: TextBox, val: string)
+	pcall(function() box:CaptureFocus() end)
+	task.wait(0.03)
+	box.Text = val
+	task.wait(0.04)
+	pcall(function() box:ReleaseFocus(true) end)
+	if type(firesignal) == "function" then
+		pcall(firesignal, box.FocusLost, true)
+	end
+end
+
+local function scanGuiForSellUnitModal(gui: ScreenGui): (GuiObject?, TextBox?, GuiObject?, GuiObject?, number?, string?)
+	if not gui or not gui.Parent or not gui.Enabled then return nil, nil, nil, nil, nil, nil end
+	local putBtn: GuiObject? = nil
+	local cancelBtn: GuiObject? = nil
+	local lowestTitle: GuiObject? = nil
+	for _, d in ipairs(gui:GetDescendants()) do
+		if (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Visible then
+			local raw = d.Text
+			if type(raw) == "string" and #raw >= 5 and #raw <= 30 then
+				local t = stripRichText(raw):lower()
+				if t == "put on sale" then
+					if isActuallyVisible(d) then putBtn = d :: GuiObject end
+				elseif t == "cancel" then
+					if isActuallyVisible(d) then cancelBtn = d :: GuiObject end
+				elseif t:find("current lowest price", 1, true) then
+					if isActuallyVisible(d) then lowestTitle = d :: GuiObject end
+				end
+			end
+		end
+	end
+	if putBtn and lowestTitle then
+		local modal: Instance? = putBtn.Parent
+		while modal and modal ~= gui do
+			if lowestTitle:IsDescendantOf(modal) then
+				local box = modal:FindFirstChildWhichIsA("TextBox", true)
+				if box and isActuallyVisible(box) then
+					local lowestVal: number? = nil
+					local bestDist = 9999
+					local ltY = lowestTitle.AbsolutePosition.Y
+					local ltX = lowestTitle.AbsolutePosition.X + lowestTitle.AbsoluteSize.X * 0.5
+					for _, lbl in ipairs(modal:GetDescendants()) do
+						if lbl:IsA("TextLabel") and lbl ~= lowestTitle and isActuallyVisible(lbl) then
+							local txt = stripRichText(lbl.Text)
+							local dy = lbl.AbsolutePosition.Y - ltY
+							local dx = math.abs((lbl.AbsolutePosition.X + lbl.AbsoluteSize.X * 0.5) - ltX)
+							if dy >= 5 and dy <= 90 and dx < 120 then
+								local parsed = parseNumberAbbrev(txt)
+								if parsed or txt:lower() == "n/a" or txt:find("no", 1, true) then
+									if dy < bestDist then
+										bestDist = dy
+										lowestVal = parsed
+									end
+								end
+							end
+						end
+					end
+					local uName: string? = nil
+					local modalLeft = (modal :: GuiObject).AbsolutePosition.X + (modal :: GuiObject).AbsoluteSize.X * 0.42
+					for _, lbl in ipairs(modal:GetDescendants()) do
+						if lbl:IsA("TextLabel") and isActuallyVisible(lbl) and lbl.AbsolutePosition.X < modalLeft then
+							local txt = stripRichText(lbl.Text)
+							local low = txt:lower()
+							if #txt >= 3 and low ~= "sell unit" and low ~= "exclusive" and low ~= "celestial"
+								and low ~= "ultimate" and low ~= "godly" and low ~= "mythic"
+								and low ~= "legendary" and low ~= "epic" and low ~= "rare" and low ~= "uncommon" and low ~= "basic"
+								and not low:find("sell for", 1, true) then
+								uName = txt
+								break
+							end
+						end
+					end
+					return modal :: GuiObject, box, putBtn, cancelBtn, lowestVal, uName
+				end
+			end
+			modal = modal.Parent
+		end
+	end
+	return nil, nil, nil, nil, nil, nil
+end
+
+local function findSellUnitModal(): (GuiObject?, TextBox?, GuiObject?, GuiObject?, number?, string?)
+	local cached = S.cachedMpGui
+	if cached and cached.Parent == PlayerGui and cached.Enabled then
+		local m, b, p, c, lv, un = scanGuiForSellUnitModal(cached)
+		if m then return m, b, p, c, lv, un end
+	end
+	for _, gui in ipairs(PlayerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Name ~= GUI_NAME and gui.Enabled and gui ~= cached then
+			local m, b, p, c, lv, un = scanGuiForSellUnitModal(gui)
+			if m then return m, b, p, c, lv, un end
+		end
+	end
+	return nil, nil, nil, nil, nil, nil
+end
+
+local function scanGuiForMarketplace(gui: ScreenGui): (GuiObject?, GuiObject?)
+	if not gui or not gui.Parent or not gui.Enabled then return nil, nil end
+	local sellTabBtn: GuiObject? = nil
+	local yourUnitsLbl: GuiObject? = nil
+	local forSaleLbl: GuiObject? = nil
+	for _, d in ipairs(gui:GetDescendants()) do
+		if (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Visible then
+			local raw = d.Text
+			if type(raw) == "string" and #raw >= 8 and #raw <= 32 then
+				local t = stripRichText(raw):lower()
+				if t == "sell units" then
+					if isActuallyVisible(d) then sellTabBtn = d :: GuiObject end
+				elseif t == "your units" then
+					if isActuallyVisible(d) then yourUnitsLbl = d :: GuiObject end
+				elseif t:find("your units for sale", 1, true) then
+					if isActuallyVisible(d) then forSaleLbl = d :: GuiObject end
+				end
+			end
+		end
+	end
+	if sellTabBtn or (yourUnitsLbl and forSaleLbl) then
+		return sellTabBtn, forSaleLbl
+	end
+	return nil, nil
+end
+
+findMarketplaceGui = function(): (ScreenGui?, GuiObject?, GuiObject?)
+	-- O(1) fast path: TTD Trading Plaza Marketplace UI lives at PlayerGui.Lobby.MarketplaceFrame
+	local lobby = PlayerGui:FindFirstChild("Lobby")
+	local mpFrame = lobby and lobby:FindFirstChild("MarketplaceFrame")
+	if lobby and lobby:IsA("ScreenGui") and mpFrame and mpFrame:IsA("GuiObject") then
+		S.cachedMpGui = lobby
+		if not lobby.Enabled or not mpFrame.Visible then
+			return nil, nil, nil
+		end
+		local sBtn, fsLbl = scanGuiForMarketplace(lobby)
+		if sBtn or fsLbl then
+			return lobby, sBtn, fsLbl
+		end
+	end
+
+	local cached = S.cachedMpGui
+	if cached and cached.Parent == PlayerGui then
+		if cached.Enabled then
+			local sBtn, fsLbl = scanGuiForMarketplace(cached)
+			if sBtn or fsLbl then
+				return cached, sBtn, fsLbl
+			end
+		end
+		if os.clock() - (S.lastFullGuiScanAt or 0) < 4.0 then
+			return nil, nil, nil
+		end
+	end
+	S.lastFullGuiScanAt = os.clock()
+	for _, gui in ipairs(PlayerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Name ~= GUI_NAME and gui.Enabled and gui ~= cached then
+			local sBtn, fsLbl = scanGuiForMarketplace(gui)
+			if sBtn or fsLbl then
+				S.cachedMpGui = gui
+				return gui, sBtn, fsLbl
+			end
+		end
+	end
+	return nil, nil, nil
+end
+
+local function getBoothSlotsFromUI(gui: ScreenGui?): (number?, number?)
+	if not gui then return nil, nil end
+	local cached = S.cachedSlotLabel
+	if cached and cached.Parent and cached:IsDescendantOf(gui) and isActuallyVisible(cached) then
+		local t = stripRichText(cached.Text)
+		local u, m = t:match("^(%d+)%s*/%s*(%d+)$")
+		if u and m then
+			local used, maxS = tonumber(u), tonumber(m)
+			if used and maxS and maxS >= 1 and maxS <= 50 then
+				return used, maxS
+			end
+		end
+	end
+	for _, d in ipairs(gui:GetDescendants()) do
+		if d:IsA("TextLabel") and d.Visible then
+			local raw = d.Text
+			if type(raw) == "string" and #raw >= 3 and #raw <= 10 and isActuallyVisible(d) then
+				local t = stripRichText(raw)
+				local u, m = t:match("^(%d+)%s*/%s*(%d+)$")
+				if u and m then
+					local used, maxS = tonumber(u), tonumber(m)
+					if used and maxS and maxS >= 1 and maxS <= 50 then
+						S.cachedSlotLabel = d
+						return used, maxS
+					end
+				end
+			end
+		end
+	end
+	return nil, nil
+end
+
+local function ensureSellUnitsTabOpen(): (ScreenGui?, number?, number?)
+	local gui, sellTabBtn, forSaleLbl = findMarketplaceGui()
+	if not gui then return nil, nil, nil end
+	if not forSaleLbl and sellTabBtn then
+		clickGuiObj(sellTabBtn, function()
+			local _, _, fs = findMarketplaceGui()
+			return fs ~= nil
+		end)
+		task.wait(0.2)
+		gui, _, forSaleLbl = findMarketplaceGui()
+	end
+	local u, m = getBoothSlotsFromUI(gui)
+	if u and m then
+		S.listedCount = u
+		S.listedMaxSlots = m
+	end
+	return gui, u, m
+end
+
+local function findLeftUnitsScrollerAndSearch(gui: ScreenGui): (ScrollingFrame?, TextBox?)
+	local scroller: ScrollingFrame? = nil
+	local bestScrollArea = 0
+	local leftThreshold = gui.AbsoluteSize.X * 0.55
+	if leftThreshold <= 0 then leftThreshold = 500 end
+	for _, d in ipairs(gui:GetDescendants()) do
+		if d:IsA("ScrollingFrame") and isActuallyVisible(d) then
+			if d.AbsolutePosition.X < leftThreshold then
+				local area = d.AbsoluteSize.X * d.AbsoluteSize.Y
+				if area > bestScrollArea and area > 10000 then
+					bestScrollArea = area
+					scroller = d
+				end
+			end
+		end
+	end
+	local searchBox: TextBox? = nil
+	for _, d in ipairs(gui:GetDescendants()) do
+		if d:IsA("TextBox") and isActuallyVisible(d) then
+			local ph = stripRichText(d.PlaceholderText):lower()
+			if ph:find("search", 1, true) or d.Name:lower():find("search", 1, true) or d.AbsolutePosition.X < leftThreshold then
+				searchBox = d
+				break
+			end
+		end
+	end
+	return scroller, searchBox
+end
+
+local function getCardClickTargets(scroller: ScrollingFrame): { GuiObject }
+	local out: { GuiObject } = {}
+	local seen: { [Instance]: boolean } = {}
+	local function hasCardAncestorInList(inst: Instance): boolean
+		local p = inst.Parent
+		while p and p ~= scroller do
+			if seen[p] then return true end
+			p = p.Parent
+		end
+		return false
+	end
+
+	-- Pass 1: Look for card-sized GuiButtons anywhere inside scroller (handles nested Grid frames)
+	for _, d in ipairs(scroller:GetDescendants()) do
+		if d:IsA("GuiButton") and isActuallyVisible(d) then
+			local sx, sy = d.AbsoluteSize.X, d.AbsoluteSize.Y
+			if sx >= 42 and sx <= 190 and sy >= 42 and sy <= 190 and not hasCardAncestorInList(d) then
+				seen[d] = true
+				table.insert(out, d)
+			end
+		end
+	end
+	-- Pass 2: If cards are Frames/ImageLabels with InputBegan instead of GuiButtons
+	if #out == 0 then
+		for _, d in ipairs(scroller:GetDescendants()) do
+			if (d:IsA("Frame") or d:IsA("ImageLabel")) and isActuallyVisible(d) then
+				local sx, sy = d.AbsoluteSize.X, d.AbsoluteSize.Y
+				if sx >= 48 and sx <= 190 and sy >= 48 and sy <= 190 and not hasCardAncestorInList(d) then
+					seen[d] = true
+					table.insert(out, d :: GuiObject)
+				end
+			end
+		end
+	end
+
+	table.sort(out, function(a, b)
+		if math.abs(a.AbsolutePosition.Y - b.AbsolutePosition.Y) > 12 then
+			return a.AbsolutePosition.Y < b.AbsolutePosition.Y
+		end
+		return a.AbsolutePosition.X < b.AbsolutePosition.X
+	end)
+	return out
+end
+
+local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
+	local mult = tonumber(CONFIG.PriceMultiplier) or 0.92
+	local minP = tonumber(CONFIG.MinPrice) or 10
+	if CONFIG.PriceMode == "beat_lowest" and lowestVal and lowestVal > 0 then
+		local p = math.floor(lowestVal * mult)
+		if p >= lowestVal then p = lowestVal - 1 end
+		if lowestVal >= 1000 and p >= 100 then
+			p = math.floor(p / 10) * 10
+			if p >= lowestVal then p = lowestVal - 10 end
+		end
+		return math.max(minP, p)
+	end
+	-- Fallback if server lowest is N/A or PriceMode == "market"
+	return math.max(minP, unit.price or minP)
+end
+
+local function listSingleUnitViaUI(unit: any): (boolean, string)
+	local gui, usedBefore = ensureSellUnitsTabOpen()
+	if not gui then
+		return false, "Open the Booth (Buy/Sell Units window) first"
+	end
+	local u0, m0 = getBoothSlotsFromUI(gui)
+	if u0 and m0 and u0 >= m0 then
+		return false, string.format("Booth full (%d/%d)", u0, m0)
+	end
+	usedBefore = u0 or S.listedCount
+
+	-- Close stale modal if one was left open
+	local oldModal, _, _, oldCancel = findSellUnitModal()
+	if oldModal and oldCancel then
+		clickGuiObj(oldCancel, function() return findSellUnitModal() == nil end)
+		task.wait(0.12)
+	end
+
+	local scroller, searchBox = findLeftUnitsScrollerAndSearch(gui)
+	if not scroller then
+		return false, "Your Units list not found in Sell Units UI"
+	end
+
+	if searchBox and unit.name and unit.name ~= "" then
+		setBoxText(searchBox, unit.name)
+		task.wait(0.32)
+	end
+
+	local cards = getCardClickTargets(scroller)
+	if #cards == 0 then
+		if searchBox then setBoxText(searchBox, "") end
+		return false, "Card not visible in Your Units (" .. tostring(unit.name) .. ")"
+	end
+
+	-- Try first matching card with allowAncestor = false (never accidentally click backdrop close button!)
+	local openedModal, priceBox, putBtn, cancelBtn, lowestVal, modalName = nil, nil, nil, nil, nil, nil
+	for i = 1, math.min(3, #cards) do
+		local okOpen = clickGuiObj(cards[i], function()
+			local m = findSellUnitModal()
+			return m ~= nil
+		end, false)
+		if okOpen then
+			openedModal, priceBox, putBtn, cancelBtn, lowestVal, modalName = findSellUnitModal()
+			if openedModal then break end
+		end
+	end
+
+	if not openedModal or not priceBox or not putBtn then
+		local c1 = cards[1]
+		local diag = string.format("cards=%d %s %.0fx%.0f gc=%s fs=%s vim=%s",
+			#cards, c1.ClassName, c1.AbsoluteSize.X, c1.AbsoluteSize.Y,
+			type(getconnections) == "function" and "Y" or "N",
+			type(firesignal) == "function" and "Y" or "N",
+			VirtualInputManager and "Y" or "N")
+		if searchBox then setBoxText(searchBox, "") end
+		return false, "Could not open modal for " .. tostring(unit.name) .. " [" .. diag .. "]"
+	end
+
+	-- Verify unit wasn't accidentally a <1000 Gems unit if name resolved differently
+	if modalName then
+		for id, info in pairs(PRICES) do
+			if info.n:lower() == modalName:lower() then
+				local checkVal = unit.shiny and ((info.sv > 0) and info.sv or info.v * 2.5) or info.v
+				if checkVal > 0 and checkVal < (tonumber(CONFIG.TrashGemThreshold) or 1000) then
+					if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end) end
+					if searchBox then setBoxText(searchBox, "") end
+					return false, "Skipped cheap unit (" .. modalName .. ")"
+				end
+				break
+			end
+		end
+	end
+
+	local targetPrice = computeQuickPriceForModal(unit, lowestVal)
+	setBoxText(priceBox, tostring(targetPrice))
+	task.wait(0.08)
+
+	local okPut = clickGuiObj(putBtn, function()
+		return findSellUnitModal() == nil
+	end)
+	if not okPut then
+		if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end) end
+		if searchBox then setBoxText(searchBox, "") end
+		return false, "Put on Sale did not confirm"
+	end
+
+	-- Wait briefly for counter X/10 to increment
+	local deadline = os.clock() + 1.5
+	local confirmedSlot = false
+	while os.clock() < deadline and not RUN.cancelled do
+		local uNow, mNow = getBoothSlotsFromUI(gui)
+		if uNow and mNow then
+			S.listedCount = uNow
+			S.listedMaxSlots = mNow
+			if uNow > usedBefore then
+				confirmedSlot = true
+				break
+			end
+		end
+		task.wait(0.1)
+	end
+
+	if searchBox then setBoxText(searchBox, "") end
+	local lowNote = lowestVal and ("lowest=" .. formatCompact(lowestVal)) or "lowest=N/A"
+	if confirmedSlot then
+		return true, string.format("Put for %s Gems (%s)", formatCompact(targetPrice), lowNote)
+	end
+	return true, string.format("Submitted %s Gems (%s)", formatCompact(targetPrice), lowNote)
+end
+
+local function executeListUnit(unit: any): (boolean, string)
+	if not S.ready or not S.patchOk then
+		return false, "Framework or IsVaild guard not ready"
+	end
+	if CONFIG.Mode == "auction" then
+		local okCall, okRes, errText = pcall(S.origInvoke, "Auction_List", unit.uid, unit.price, unit.category or "Troops", false)
+		if not okCall then return false, tostring(okRes) end
+		if okRes then return true, "Auction_List OK" end
+		return false, tostring(errText or "Auction_List rejected")
+	end
+	return listSingleUnitViaUI(unit)
+end
+
+-- ============================================================================
+-- SERVER AUTO-HOP TO LARGEST POPULATED PLAZA SERVER
+-- ============================================================================
+local function httpGetJson(url: string): any
+	local reqFn = (type(request) == "function" and request)
+		or (type(http_request) == "function" and http_request)
+		or (syn and type(syn.request) == "function" and syn.request)
+		or nil
+	local body: string? = nil
+	if reqFn then
+		local ok, res = pcall(reqFn, { Url = url, Method = "GET" })
+		if ok and type(res) == "table" and tonumber(res.StatusCode) == 200 and type(res.Body) == "string" then
+			body = res.Body
+		end
+	else
+		local ok, raw = pcall(function() return game:HttpGet(url) end)
+		if ok and type(raw) == "string" then body = raw end
+	end
+	if not body then return nil end
+	local okD, dec = pcall(function() return HttpService:JSONDecode(body) end)
+	return okD and dec or nil
+end
+
+local function findBestLargerServer(minGain: number): ({ jobId: string, players: number, maxPlayers: number, source: string, placeKind: string? }?, string?)
+	local curPlayers = #Players:GetPlayers()
+	local maxP = math.max(curPlayers + 1, Players.MaxPlayers or 40)
+
+	-- Source 1: Game's native ServersManager_Servers replica (verified in ttd.rbxlx ServerListHandler)
+	if S.framework and S.patchOk then
+		local okRep, bestGame = pcall(function()
+			local repMod = S.framework:WaitForModule("Replicate")
+			local univ = S.framework:WaitForModule("Universe")
+			local isPro = univ and type(univ.IsInAllowedPlaces) == "function" and univ:IsInAllowedPlaces({ "TradingPlazaPro" })
+			local placeKind = isPro and "TradingPlazaPro" or "TradingPlaza"
+			local srvRep = repMod and repMod:WaitForReplica("ServersManager_Servers")
+			local srvData = srvRep and srvRep:GetData()
+			local list = srvData and srvData.servers
+			if type(list) ~= "table" then return nil end
+
+			local best = nil
+			for _, v in pairs(list) do
+				if type(v) == "table" and type(v.jobid) == "string" and v.jobid ~= "" and v.jobid ~= game.JobId and not S.failedJobIds[v.jobid] then
+					local pc = tonumber(v.players) or 0
+					if pc < maxP and pc >= (curPlayers + minGain) then
+						if not best or pc > best.players or (pc == best.players and (tonumber(v.listings) or 0) > best.listings) then
+							best = {
+								jobId = v.jobid,
+								players = pc,
+								maxPlayers = maxP,
+								listings = tonumber(v.listings) or 0,
+								source = "native",
+								placeKind = placeKind,
+							}
+						end
+					end
+				end
+			end
+			return best
+		end)
+		if okRep and type(bestGame) == "table" then
+			return bestGame, nil
+		end
+	end
+
+	-- Source 2: Fallback to Roblox Public Servers API (sorted descending by player count)
+	local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100", game.PlaceId)
+	local dec = httpGetJson(url)
+	if type(dec) ~= "table" or type(dec.data) ~= "table" then
+		return nil, "no server list available"
+	end
+	local best = nil
+	for _, srv in ipairs(dec.data) do
+		if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" and srv.id ~= game.JobId and not S.failedJobIds[srv.id] then
+			local pc = tonumber(srv.playing) or 0
+			local mp = tonumber(srv.maxPlayers) or maxP
+			if pc < mp and pc >= (curPlayers + minGain) then
+				if not best or pc > best.players then
+					best = {
+						jobId = srv.id,
+						players = pc,
+						maxPlayers = mp,
+						source = "roblox_api",
+						placeKind = nil,
+					}
+				end
+			end
+		end
+	end
+	if not best then
+		return nil, string.format("no server bigger than %d (+%d)", curPlayers, minGain)
+	end
+	return best, nil
+end
+
+local function hopToLargerServer(forceNow: boolean)
+	if S.hopping or RUN.cancelled then return end
+	local curPlayers = #Players:GetPlayers()
+	local minGain = forceNow and 1 or (tonumber(CONFIG.MinHopGain) or 4)
+	S.hopping = true
+	logMsg(string.format("[HOP] Searching bigger server (now %d/%d)...", curPlayers, Players.MaxPlayers or 40))
+
+	local best, err = findBestLargerServer(minGain)
+	if not best then
+		S.hopping = false
+		logMsg("[HOP] " .. tostring(err or "Current server is already top populated"))
+		return
+	end
+
+	logMsg(string.format("[HOP] Jumping -> %d/%d players (%s)...", best.players, best.maxPlayers, best.source))
+	local failConn: RBXScriptConnection? = nil
+	failConn = TeleportService.TeleportInitFailed:Connect(function(_, result)
+		S.failedJobIds[best.jobId] = true
+		S.hopping = false
+		if failConn then failConn:Disconnect() end
+		logMsg("[HOP] Failed (" .. tostring(result) .. "), blacklisted server")
+	end)
+
+	local jumped = false
+	if best.source == "native" and best.placeKind and S.origFire and S.patchOk then
+		jumped = pcall(S.origFire, "ServerList_JoinJobId", best.jobId, best.placeKind)
+	end
+	if not jumped then
+		local okTp, errTp = pcall(function()
+			TeleportService:TeleportToPlaceInstance(game.PlaceId, best.jobId, LocalPlayer)
+		end)
+		if not okTp then
+			S.failedJobIds[best.jobId] = true
+			if failConn then failConn:Disconnect() end
+			S.hopping = false
+			logMsg("[HOP] Teleport error: " .. tostring(errTp))
+		end
+	end
+	task.delay(10, function()
+		if failConn then failConn:Disconnect() end
+		S.hopping = false
+	end)
+end
+
+-- Auto-Sell Loop: 1) Audit units -> 2) Sell <1000 Gems trash for Coins -> 3) Quick-sell >=1000 Gems via Booth Sell Units UI
+local function runAutoSellerLoop(singlePassOnly: boolean?)
+	logMsg(string.format("Audit starting (%s, %s %d%%)...", CONFIG.Mode, CONFIG.PriceMode, math.floor(CONFIG.PriceMultiplier * 100)))
+	while (S.running or singlePassOnly) and not RUN.cancelled do
+		refreshCurrencyStats()
+		local trashList, sellList = auditInventory()
+		local estMarketSum = 0
+		for _, u in ipairs(sellList) do estMarketSum += u.price end
+		logMsg(string.format("[AUDIT] Trash (<1K): %d -> Coins | QuickSell (>=1K): %d (~%s Gems)",
+			#trashList, #sellList, formatCompact(estMarketSum)))
+
+		if CONFIG.SellTrashForCoins and #trashList > 0 then
+			sellTrashUnitsForCoins(trashList)
+		end
+
+		if (S.running or singlePassOnly) and #sellList > 0 then
+			if CONFIG.Mode == "booth" then
+				local gui, uNow, mNow = ensureSellUnitsTabOpen()
+				if not gui then
+					logMsg("[WAIT] Open your Booth (Buy/Sell Units UI) to list units")
+				elseif uNow and mNow and uNow >= mNow then
+					logMsg(string.format("[DONE] Booth full (%d/%d)", uNow, mNow))
+					if singlePassOnly then break end
+				else
+					local limitSlots = mNow or CONFIG.MaxSlots
+					for _, u in ipairs(sellList) do
+						if (not S.running and not singlePassOnly) or RUN.cancelled then break end
+						local curU, curM = getBoothSlotsFromUI(gui)
+						if curU and curM and curU >= curM then
+							logMsg(string.format("[DONE] Booth full (%d/%d)", curU, curM))
+							break
+						end
+						if S.listedCount >= limitSlots then break end
+
+						local ok, info = executeListUnit(u)
+						logMsg(string.format("%s %s%s -> %s",
+							ok and "[LISTED]" or "[SKIP]",
+							u.name, u.shiny and " ★" or "", info))
+						if not ok and (info:find("Booth full", 1, true) or info:find("Open the Booth", 1, true)) then
+							break
+						end
+						task.wait(CONFIG.DelayBetweenLists)
+					end
+				end
+			else
+				for _, u in ipairs(sellList) do
+					if (not S.running and not singlePassOnly) or RUN.cancelled then break end
+					if S.listedCount >= CONFIG.MaxSlots then break end
+					local ok, info = executeListUnit(u)
+					logMsg(string.format("%s %s%s -> %s Gems (%s)",
+						ok and "[LISTED]" or "[FAIL]",
+						u.name, u.shiny and " ★" or "",
+						formatCompact(u.price), info))
+					task.wait(CONFIG.DelayBetweenLists)
+				end
+			end
+		end
+		if updateUI then pcall(updateUI) end
+		if singlePassOnly then break end
+		local t = 0
+		while t < CONFIG.LoopInterval and S.running and not RUN.cancelled do
+			task.wait(0.25)
+			t += 0.25
+		end
+	end
+	if singlePassOnly then S.running = false end
+	if updateUI then pcall(updateUI) end
+	logMsg("Auto-Seller pass finished")
+end
+
+-- ============================================================================
+-- COMPACT NOIR UI (positioned on right edge so it never covers Sell Units UI)
+-- ============================================================================
+local sg = Instance.new("ScreenGui")
+sg.Name = GUI_NAME
+sg.ResetOnSpawn = false
+sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+sg.Parent = PlayerGui
+
+local main = Instance.new("Frame")
+main.Size = UDim2.fromOffset(420, 456)
+main.Position = UDim2.new(1, -432, 0.5, -228)
+main.BackgroundColor3 = Color3.fromRGB(14, 17, 26)
+main.BorderSizePixel = 0
+main.Active = true
+main.Draggable = true
+main.Parent = sg
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 12)
+local mStroke = Instance.new("UIStroke", main)
+mStroke.Color = Color3.fromRGB(56, 189, 248)
+mStroke.Thickness = 1.4
+mStroke.Transparency = 0.35
+
+local title = Instance.new("TextLabel", main)
+title.Position = UDim2.fromOffset(14, 10)
+title.Size = UDim2.new(1, -90, 0, 22)
+title.BackgroundTransparency = 1
+title.Text = "Kairo Plaza Auto-Seller  •  Sell Units UI"
+title.TextColor3 = Color3.fromRGB(240, 246, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 13
+title.TextXAlignment = Enum.TextXAlignment.Left
+
+local closeBtn = Instance.new("TextButton", main)
+closeBtn.Position = UDim2.new(1, -34, 0, 8)
+closeBtn.Size = UDim2.fromOffset(26, 24)
+closeBtn.BackgroundColor3 = Color3.fromRGB(30, 36, 52)
+closeBtn.Text = "✕"
+closeBtn.TextColor3 = Color3.fromRGB(248, 113, 113)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 12
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+closeBtn.MouseButton1Click:Connect(function()
+	RUN.cancelled = true
+	S.running = false
+	sg:Destroy()
+end)
+
+local statsLabel = Instance.new("TextLabel", main)
+statsLabel.Position = UDim2.fromOffset(14, 40)
+statsLabel.Size = UDim2.new(1, -28, 0, 48)
+statsLabel.BackgroundColor3 = Color3.fromRGB(20, 25, 38)
+statsLabel.TextColor3 = Color3.fromRGB(165, 243, 252)
+statsLabel.Font = Enum.Font.GothamSemibold
+statsLabel.TextSize = 11
+statsLabel.TextWrapped = true
+statsLabel.Text = "Connecting to MultiboxFramework..."
+Instance.new("UICorner", statsLabel).CornerRadius = UDim.new(0, 8)
+
+-- Controls Row 1: Price undercut preset, Trash->Coins, Booth Auto-Trigger
+local row1 = Instance.new("Frame", main)
+row1.Position = UDim2.fromOffset(14, 96)
+row1.Size = UDim2.new(1, -28, 0, 30)
+row1.BackgroundTransparency = 1
+
+local multBtn = Instance.new("TextButton", row1)
+multBtn.Size = UDim2.new(0.32, 0, 1, 0)
+multBtn.BackgroundColor3 = Color3.fromRGB(26, 33, 50)
+multBtn.TextColor3 = Color3.fromRGB(253, 224, 71)
+multBtn.Font = Enum.Font.GothamBold
+multBtn.TextSize = 10
+multBtn.Text = "Lowest -8%"
+Instance.new("UICorner", multBtn).CornerRadius = UDim.new(0, 8)
+
+local trashBtn = Instance.new("TextButton", row1)
+trashBtn.Position = UDim2.new(0.34, 0, 0, 0)
+trashBtn.Size = UDim2.new(0.32, 0, 1, 0)
+trashBtn.BackgroundColor3 = Color3.fromRGB(26, 33, 50)
+trashBtn.TextColor3 = Color3.fromRGB(251, 191, 36)
+trashBtn.Font = Enum.Font.GothamBold
+trashBtn.TextSize = 10
+trashBtn.Text = "<1K->Coins: ON"
+Instance.new("UICorner", trashBtn).CornerRadius = UDim.new(0, 8)
+
+local boothAutoBtn = Instance.new("TextButton", row1)
+boothAutoBtn.Position = UDim2.new(0.68, 0, 0, 0)
+boothAutoBtn.Size = UDim2.new(0.32, 0, 1, 0)
+boothAutoBtn.BackgroundColor3 = Color3.fromRGB(26, 33, 50)
+boothAutoBtn.TextColor3 = Color3.fromRGB(147, 197, 253)
+boothAutoBtn.Font = Enum.Font.GothamBold
+boothAutoBtn.TextSize = 10
+boothAutoBtn.Text = "At Booth: AUTO"
+Instance.new("UICorner", boothAutoBtn).CornerRadius = UDim.new(0, 8)
+
+local row2 = Instance.new("Frame", main)
+row2.Position = UDim2.fromOffset(14, 132)
+row2.Size = UDim2.new(1, -28, 0, 34)
+row2.BackgroundTransparency = 1
+
+local startBtn = Instance.new("TextButton", row2)
+startBtn.Size = UDim2.new(0.46, 0, 1, 0)
+startBtn.BackgroundColor3 = Color3.fromRGB(34, 197, 94)
+startBtn.TextColor3 = Color3.fromRGB(10, 14, 18)
+startBtn.Font = Enum.Font.GothamBold
+startBtn.TextSize = 11
+startBtn.Text = "▶ Run Now"
+Instance.new("UICorner", startBtn).CornerRadius = UDim.new(0, 8)
+
+local modeBtn = Instance.new("TextButton", row2)
+modeBtn.Position = UDim2.new(0.48, 0, 0, 0)
+modeBtn.Size = UDim2.new(0.24, 0, 1, 0)
+modeBtn.BackgroundColor3 = Color3.fromRGB(26, 33, 50)
+modeBtn.TextColor3 = Color3.fromRGB(147, 197, 253)
+modeBtn.Font = Enum.Font.GothamBold
+modeBtn.TextSize = 10
+modeBtn.Text = "Booth UI"
+Instance.new("UICorner", modeBtn).CornerRadius = UDim.new(0, 8)
+
+local priceModeBtn = Instance.new("TextButton", row2)
+priceModeBtn.Position = UDim2.new(0.74, 0, 0, 0)
+priceModeBtn.Size = UDim2.new(0.26, 0, 1, 0)
+priceModeBtn.BackgroundColor3 = Color3.fromRGB(56, 189, 248)
+priceModeBtn.TextColor3 = Color3.fromRGB(10, 14, 18)
+priceModeBtn.Font = Enum.Font.GothamBold
+priceModeBtn.TextSize = 10
+priceModeBtn.Text = "Beat Low"
+Instance.new("UICorner", priceModeBtn).CornerRadius = UDim.new(0, 8)
+
+local row3 = Instance.new("Frame", main)
+row3.Position = UDim2.fromOffset(14, 172)
+row3.Size = UDim2.new(1, -28, 0, 30)
+row3.BackgroundTransparency = 1
+
+local autoHopBtn = Instance.new("TextButton", row3)
+autoHopBtn.Size = UDim2.new(0.49, 0, 1, 0)
+autoHopBtn.BackgroundColor3 = Color3.fromRGB(26, 33, 50)
+autoHopBtn.TextColor3 = Color3.fromRGB(167, 243, 208)
+autoHopBtn.Font = Enum.Font.GothamBold
+autoHopBtn.TextSize = 10
+autoHopBtn.Text = "AutoHop: ON"
+Instance.new("UICorner", autoHopBtn).CornerRadius = UDim.new(0, 8)
+
+local hopNowBtn = Instance.new("TextButton", row3)
+hopNowBtn.Position = UDim2.new(0.51, 0, 0, 0)
+hopNowBtn.Size = UDim2.new(0.49, 0, 1, 0)
+hopNowBtn.BackgroundColor3 = Color3.fromRGB(168, 85, 247)
+hopNowBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+hopNowBtn.Font = Enum.Font.GothamBold
+hopNowBtn.TextSize = 10
+hopNowBtn.Text = "Hop Bigger Server"
+Instance.new("UICorner", hopNowBtn).CornerRadius = UDim.new(0, 8)
+
+local logBox = Instance.new("TextLabel", main)
+logBox.Position = UDim2.fromOffset(14, 210)
+logBox.Size = UDim2.new(1, -28, 1, -224)
+logBox.BackgroundColor3 = Color3.fromRGB(10, 12, 18)
+logBox.TextColor3 = Color3.fromRGB(203, 213, 225)
+logBox.Font = Enum.Font.Code
+logBox.TextSize = 10
+logBox.TextXAlignment = Enum.TextXAlignment.Left
+logBox.TextYAlignment = Enum.TextYAlignment.Top
+logBox.TextWrapped = true
+logBox.Text = "Logs will appear here..."
+Instance.new("UICorner", logBox).CornerRadius = UDim.new(0, 8)
+local pad = Instance.new("UIPadding", logBox)
+pad.PaddingLeft, pad.PaddingRight, pad.PaddingTop = UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8)
+
+local MULTS = { 0.85, 0.90, 0.92, 0.95, 0.98 }
+local multIdx = 3
+multBtn.MouseButton1Click:Connect(function()
+	multIdx = (multIdx % #MULTS) + 1
+	CONFIG.PriceMultiplier = MULTS[multIdx]
+	saveLearnedSpec()
+	if updateUI then updateUI() end
+end)
+
+trashBtn.MouseButton1Click:Connect(function()
+	CONFIG.SellTrashForCoins = not CONFIG.SellTrashForCoins
+	saveLearnedSpec()
+	if updateUI then updateUI() end
+end)
+
+boothAutoBtn.MouseButton1Click:Connect(function()
+	CONFIG.AutoTriggerAtBooth = not CONFIG.AutoTriggerAtBooth
+	saveLearnedSpec()
+	if updateUI then updateUI() end
+end)
+
+modeBtn.MouseButton1Click:Connect(function()
+	CONFIG.Mode = (CONFIG.Mode == "booth") and "auction" or "booth"
+	saveLearnedSpec()
+	if updateUI then updateUI() end
+end)
+
+priceModeBtn.MouseButton1Click:Connect(function()
+	CONFIG.PriceMode = (CONFIG.PriceMode == "beat_lowest") and "market" or "beat_lowest"
+	saveLearnedSpec()
+	if updateUI then updateUI() end
+end)
+
+autoHopBtn.MouseButton1Click:Connect(function()
+	CONFIG.AutoHopEnabled = not CONFIG.AutoHopEnabled
+	saveLearnedSpec()
+	if updateUI then updateUI() end
+end)
+
+hopNowBtn.MouseButton1Click:Connect(function()
+	task.spawn(hopToLargerServer, true)
+end)
+
+startBtn.MouseButton1Click:Connect(function()
+	if not S.ready then
+		logMsg("Still connecting to MultiboxFramework...")
+		return
+	end
+	S.running = not S.running
+	if updateUI then updateUI() end
+	if S.running then
+		task.spawn(runAutoSellerLoop, false)
+	end
+end)
+
+updateUI = function()
+	refreshCurrencyStats()
+	local mpGui = (S.cachedMpGui and S.cachedMpGui.Parent == PlayerGui and S.cachedMpGui.Enabled) and S.cachedMpGui or nil
+	local slotUsed = S.listedCount
+	local slotMax = S.listedMaxSlots
+	local tCnt, sCnt = S.lastTrashCount, S.lastSellCount
+	local curP = #Players:GetPlayers()
+	local maxP = math.max(curP, Players.MaxPlayers or 40)
+	statsLabel.Text = string.format(
+		"Gems: %s (+%s) | Coins: %s (+%s) | Slots: %d/%d\nTrash(<1K): %d | Quick(>=1K): %d | Plr: %d/%d | %s",
+		formatCompact(S.currentGems), formatCompact(S.sessionEarned),
+		formatCompact(S.currentCoins), formatCompact(S.coinsEarned),
+		slotUsed, slotMax,
+		tCnt, sCnt,
+		curP, maxP,
+		S.atBooth and "SELL UI" or "Idle"
+	)
+	local pctOff = math.max(1, math.floor((1 - CONFIG.PriceMultiplier) * 100))
+	multBtn.Text = CONFIG.PriceMode == "beat_lowest"
+		and string.format("Lowest -%d%%", pctOff)
+		or string.format("Market %d%%", math.floor(CONFIG.PriceMultiplier * 100))
+	trashBtn.Text = CONFIG.SellTrashForCoins and "<1K->Coins: ON" or "<1K->Coins: OFF"
+	boothAutoBtn.Text = CONFIG.AutoTriggerAtBooth and "At Booth: AUTO" or "At Booth: MAN"
+	modeBtn.Text = CONFIG.Mode == "booth" and "Booth UI" or "Auction"
+	priceModeBtn.Text = CONFIG.PriceMode == "beat_lowest" and "Beat Low" or "Vaulted"
+	autoHopBtn.Text = CONFIG.AutoHopEnabled and "AutoHop: ON" or "AutoHop: OFF"
+	hopNowBtn.Text = S.hopping and "Hopping..." or "Hop Bigger Server"
+	startBtn.Text = S.running and "■ Stop" or "▶ Run Now"
+	startBtn.BackgroundColor3 = S.running and Color3.fromRGB(239, 68, 68) or Color3.fromRGB(34, 197, 94)
+	local preview = {}
+	for i = 1, math.min(12, #S.logs) do table.insert(preview, S.logs[i]) end
+	logBox.Text = #preview > 0 and table.concat(preview, "\n") or "Ready."
+end
+
+task.spawn(function()
+	loadSavedConfig()
+	if connectFramework() then
+		refreshCurrencyStats()
+		auditInventory()
+		local auditQueued = false
+		pcall(function()
+			S.replica:ConnectIndexesChanged({ "Currencies", "MarketplaceUnitsSelling", "InventoryItems" }, function()
+				refreshCurrencyStats()
+				if not auditQueued then
+					auditQueued = true
+					task.delay(0.35, function()
+						auditQueued = false
+						if not RUN.cancelled then
+							auditInventory()
+							if updateUI then pcall(updateUI) end
+						end
+					end)
+				end
+			end)
+		end)
+		-- Lightweight watcher (1.25s, zero Workspace scans): triggers only when Booth Sell UI is open
+		task.spawn(function()
+			while not RUN.cancelled do
+				local near, why = detectPlayerAtBooth()
+				local changed = (near ~= S.atBooth)
+				S.atBooth = near
+				if near and CONFIG.AutoTriggerAtBooth and not S.boothTriggeredThisVisit and not S.running then
+					S.boothTriggeredThisVisit = true
+					logMsg("Booth UI opened -> starting audit & quick-sell!")
+					S.running = true
+					task.spawn(runAutoSellerLoop, true)
+				elseif not near then
+					S.boothTriggeredThisVisit = false
+				end
+				if changed and updateUI then pcall(updateUI) end
+				task.wait(1.25)
+			end
+		end)
+		-- Auto-Hop watcher: only hops if server is below AutoHopRatio, idle (no active booth/slots), and a significantly larger server exists
+		task.spawn(function()
+			task.wait(4.0)
+			while not RUN.cancelled do
+				if CONFIG.AutoHopEnabled and not S.hopping and not S.running and not S.atBooth and S.listedCount == 0 then
+					local curP = #Players:GetPlayers()
+					local maxP = math.max(curP + 1, Players.MaxPlayers or 40)
+					if curP < math.floor(maxP * (tonumber(CONFIG.AutoHopRatio) or 0.75)) then
+						hopToLargerServer(false)
+					end
+				end
+				task.wait(tonumber(CONFIG.AutoHopInterval) or 18)
+			end
+		end)
+	end
+	if updateUI then pcall(updateUI) end
+end)
