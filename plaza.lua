@@ -1486,37 +1486,73 @@ local function fireConnectionsOnSignal(sig: any, ...)
 	return fired
 end
 
+local function isPointInOwnHud(x: number, y: number): boolean
+	local ownGui = PlayerGui:FindFirstChild(GUI_NAME)
+	if not ownGui or not ownGui:IsA("ScreenGui") or not ownGui.Enabled then return false end
+	local insetY = ownGui.IgnoreGuiInset and 0 or GuiService:GetGuiInset().Y
+	for _, ch in ipairs(ownGui:GetChildren()) do
+		if ch:IsA("GuiObject") and ch.Visible then
+			local px, py = ch.AbsolutePosition.X, ch.AbsolutePosition.Y + insetY
+			local sx, sy = ch.AbsoluteSize.X, ch.AbsoluteSize.Y
+			if x >= (px - 4) and x <= (px + sx + 4) and y >= (py - 4) and y <= (py + sy + 4) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
 local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAncestor: boolean?, allowMouseTap: boolean?): boolean
 	if not obj then return false end
+	local ownGui = PlayerGui:FindFirstChild(GUI_NAME)
+	if ownGui and obj:IsDescendantOf(ownGui) then return false end
 	local btns = collectButtonsForTarget(obj, allowAncestor ~= false)
 	local targetBtn: GuiButton? = btns[1]
 	local targetObj: GuiObject? = (targetBtn :: any) or (obj:IsA("GuiObject") and (obj :: GuiObject) or nil)
-	local cx, cy = 0, 0
-	if targetObj then
-		local sgParent = targetObj:FindFirstAncestorWhichIsA("ScreenGui")
+	local function getCenterScreen(g: GuiObject): (number, number)
+		local sgParent = g:FindFirstAncestorWhichIsA("ScreenGui")
 		local insetY = (sgParent and sgParent.IgnoreGuiInset) and 0 or GuiService:GetGuiInset().Y
-		cx = targetObj.AbsolutePosition.X + targetObj.AbsoluteSize.X * 0.5
-		cy = targetObj.AbsolutePosition.Y + targetObj.AbsoluteSize.Y * 0.5 + insetY
+		return g.AbsolutePosition.X + g.AbsoluteSize.X * 0.5, g.AbsolutePosition.Y + g.AbsoluteSize.Y * 0.5 + insetY
 	end
 
 	-- 1. Fast path: getconnections on GuiButtons
+	local firedConn = false
 	if type(getconnections) == "function" then
 		for _, btn in ipairs(btns) do
-			fireConnectionsOnSignal(btn.Activated)
-			fireConnectionsOnSignal(btn.MouseButton1Click)
+			local f1 = fireConnectionsOnSignal(btn.Activated)
+			local f2 = fireConnectionsOnSignal(btn.MouseButton1Click)
+			if f1 or f2 then firedConn = true end
 			if verifyFn then
 				local t0 = os.clock()
-				while os.clock() - t0 < 0.24 do
+				while os.clock() - t0 < 0.36 do
 					if verifyFn() then return true end
 					task.wait(0.06)
 				end
 			end
 		end
-		if not verifyFn and #btns > 0 then return true end
+		if not verifyFn and #btns > 0 and firedConn then return true end
 	end
 
-	-- 2. Try GuiService.SelectedObject + Return (KeyCode 13)
-	if targetBtn and VirtualInputManager and targetBtn.AbsoluteSize.X > 2 and targetBtn.AbsoluteSize.Y > 2 then
+	-- 2. Try firesignal on GuiButtons before touching keyboard/mouse
+	local okSig = false
+	if type(firesignal) == "function" then
+		for _, btn in ipairs(btns) do
+			pcall(firesignal, btn.Activated)
+			pcall(firesignal, btn.MouseButton1Click)
+			okSig = true
+			if verifyFn then
+				local t0 = os.clock()
+				while os.clock() - t0 < 0.28 do
+					if verifyFn() then return true end
+					task.wait(0.06)
+				end
+			end
+		end
+		if not verifyFn and okSig then return true end
+	end
+
+	-- 3. Only if script signals did not trigger, try GuiService.SelectedObject + Return
+	if not firedConn and targetBtn and isActuallyVisible(targetBtn) and VirtualInputManager and targetBtn.AbsoluteSize.X > 2 and targetBtn.AbsoluteSize.Y > 2 then
 		local prevSel = targetBtn.Selectable
 		pcall(function() targetBtn.Selectable = true end)
 		pcall(function()
@@ -1542,42 +1578,28 @@ local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAnce
 		end
 	end
 
-	-- 3. Try firesignal on GuiButtons
-	local okSig = false
-	if type(firesignal) == "function" then
-		for _, btn in ipairs(btns) do
-			pcall(firesignal, btn.Activated)
-			pcall(firesignal, btn.MouseButton1Click)
-			okSig = true
+	-- 4. Optional mouse tap strictly if target is still visible, not verified yet, and NOT covered by our HUD
+	if allowMouseTap and targetObj and isActuallyVisible(targetObj) and (not verifyFn or not verifyFn())
+		and VirtualInputManager and targetObj.AbsoluteSize.X > 40 and targetObj.AbsoluteSize.X <= 720 then
+		local cx, cy = getCenterScreen(targetObj)
+		if not isPointInOwnHud(cx, cy) then
+			pcall(function()
+				VirtualInputManager:SendMouseMoveEvent(cx, cy, game)
+				task.wait(0.02)
+				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+				task.wait(0.03)
+				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+			end)
 			if verifyFn then
-				local t0 = os.clock()
-				while os.clock() - t0 < 0.20 do
+				local t1 = os.clock()
+				while os.clock() - t1 < 0.28 do
 					if verifyFn() then return true end
-					task.wait(0.06)
+					task.wait(0.04)
 				end
+				return false
 			end
+			return true
 		end
-		if not verifyFn and okSig then return true end
-	end
-
-	-- 4. Optional mouse tap strictly for large isolated modal buttons (Confirm / Cancel / Okay!)
-	if allowMouseTap and targetObj and VirtualInputManager and targetObj.AbsoluteSize.X > 40 and targetObj.AbsoluteSize.X <= 720 then
-		pcall(function()
-			VirtualInputManager:SendMouseMoveEvent(cx, cy, game)
-			task.wait(0.02)
-			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
-			task.wait(0.03)
-			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
-		end)
-		if verifyFn then
-			local t1 = os.clock()
-			while os.clock() - t1 < 0.25 do
-				if verifyFn() then return true end
-				task.wait(0.04)
-			end
-			return false
-		end
-		return true
 	end
 	return okSig
 end
@@ -1957,7 +1979,19 @@ local function findOkayPopup(): (GuiObject?, GuiObject?, string?, string?)
 	return nil, nil, nil, nil
 end
 
+local function closeAuctionFrameIfOpen()
+	if not S.framework then return end
+	pcall(function()
+		local gfm = S.framework:WaitForModule("GuiFramesManager")
+		local mgr = gfm and gfm:WaitForManager("UIFramesManager")
+		if mgr and type(mgr.IsFrameOpen) == "function" and mgr:IsFrameOpen("Auction") then
+			pcall(mgr.CloseFrame, mgr, "Auction")
+		end
+	end)
+end
+
 local function reopenMarketplaceBoothIfNeeded(): ScreenGui?
+	closeAuctionFrameIfOpen()
 	local gui = findMarketplaceGui()
 	if gui then return gui end
 	-- Try native UIFramesManager first (BigNotify hides MarketplaceFrame temporarily)
@@ -2004,18 +2038,20 @@ local function dismissOkayPopupIfAny(): (string?, string?)
 					pcall(firesignal, targetBtn.MouseButton1Click)
 				end
 			end
-			if VirtualInputManager and b:IsA("GuiObject") then
+			if VirtualInputManager and b:IsA("GuiObject") and isActuallyVisible(b) and findOkayPopup() ~= nil then
 				local sgP = b:FindFirstAncestorWhichIsA("ScreenGui")
 				local insetY = (sgP and sgP.IgnoreGuiInset) and 0 or GuiService:GetGuiInset().Y
 				local cx = b.AbsolutePosition.X + b.AbsoluteSize.X * 0.5
 				local cy = b.AbsolutePosition.Y + b.AbsoluteSize.Y * 0.5 + insetY
-				pcall(function()
-					VirtualInputManager:SendMouseMoveEvent(cx, cy, game)
-					task.wait(0.03)
-					VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
-					task.wait(0.04)
-					VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
-				end)
+				if not isPointInOwnHud(cx, cy) then
+					pcall(function()
+						VirtualInputManager:SendMouseMoveEvent(cx, cy, game)
+						task.wait(0.03)
+						VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+						task.wait(0.04)
+						VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+					end)
+				end
 			end
 		end
 		task.wait(0.14)
@@ -2133,6 +2169,7 @@ local function getBoothSlotsFromUI(gui: ScreenGui?): (number?, number?)
 end
 
 local function ensureSellUnitsTabOpen(): (ScreenGui?, number?, number?)
+	closeAuctionFrameIfOpen()
 	local gui, sellTabBtn, forSaleLbl = findMarketplaceGui()
 	if not gui then return nil, nil, nil end
 	if not forSaleLbl and sellTabBtn then
@@ -3050,10 +3087,11 @@ local function unlistSingleSlotViaUI(gui: ScreenGui, meta: any): (boolean, boole
 					return true, false
 				end
 				local cand = ordered[tryIdx]
+				local hasDirectBtn = cand.obj:IsA("GuiButton") or (cand.obj:FindFirstChildWhichIsA("GuiButton", true) ~= nil)
 				clickGuiObj(cand.obj, function()
 					local stillListed = getListedUidSet(getReplicaData())[meta.uid] == true
 					return (not stillListed) or (findRemoveConfirmModal() ~= nil) or (findOkayPopup() ~= nil)
-				end, true, true)
+				end, not hasDirectBtn, true)
 
 				local rmDeadline = os.clock() + 1.10
 				while os.clock() < rmDeadline and not RUN.cancelled do
@@ -3366,6 +3404,7 @@ local function unlistAllUnitsFromBooth(relistAfter: boolean?)
 	S.busyListing = true
 	S.boothTriggeredThisVisit = true
 	if relistAfter then
+		CONFIG.Mode = "booth"
 		S.serverLowestCache = {}
 		S.priceOverrideByUid = {}
 		S.repriceHistory = {}
