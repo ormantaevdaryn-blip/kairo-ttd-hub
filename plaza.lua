@@ -1557,6 +1557,12 @@ local function isPointInOwnHud(x: number, y: number): boolean
 	return false
 end
 
+local function getCenterScreen(g: GuiObject): (number, number)
+	local sgParent = g:FindFirstAncestorWhichIsA("ScreenGui")
+	local insetY = (sgParent and sgParent.IgnoreGuiInset) and 0 or GuiService:GetGuiInset().Y
+	return g.AbsolutePosition.X + g.AbsoluteSize.X * 0.5, g.AbsolutePosition.Y + g.AbsoluteSize.Y * 0.5 + insetY
+end
+
 local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAncestor: boolean?, allowMouseTap: boolean?): boolean
 	if not obj then return false end
 	local ownGui = PlayerGui:FindFirstChild(GUI_NAME)
@@ -1564,11 +1570,6 @@ local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAnce
 	local btns = collectButtonsForTarget(obj, allowAncestor ~= false)
 	local targetBtn: GuiButton? = btns[1]
 	local targetObj: GuiObject? = (targetBtn :: any) or (obj:IsA("GuiObject") and (obj :: GuiObject) or nil)
-	local function getCenterScreen(g: GuiObject): (number, number)
-		local sgParent = g:FindFirstAncestorWhichIsA("ScreenGui")
-		local insetY = (sgParent and sgParent.IgnoreGuiInset) and 0 or GuiService:GetGuiInset().Y
-		return g.AbsolutePosition.X + g.AbsoluteSize.X * 0.5, g.AbsolutePosition.Y + g.AbsoluteSize.Y * 0.5 + insetY
-	end
 
 	-- 1. Fast path: getconnections on GuiButtons
 	local firedConn = false
