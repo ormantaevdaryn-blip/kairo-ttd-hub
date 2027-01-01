@@ -31,7 +31,7 @@ local oldGui = PlayerGui:FindFirstChild(GUI_NAME)
 if oldGui then oldGui:Destroy() end
 
 local CONFIG = {
-	PriceMultiplier = 0.92,      -- 0.92 = ставим на 8% ниже Current Lowest Price (или 85% от рынка если N/A)
+	PriceMultiplier = 0.90,      -- 0.90 = ставим на 10% ниже Current Lowest Price (или 90% от рынка если N/A)
 	PriceMode = "beat_lowest",   -- "beat_lowest" (ниже Current Lowest Price) | "market" (% от VaultedValuesX)
 	TrashGemThreshold = 1000,    -- всё дешевле 1000 Gems продаётся за Coins через SellTroops
 	SellTrashForCoins = true,    -- продавать мусор (< 1000 Gems) за Coins перед выставлением
@@ -48,7 +48,7 @@ local CONFIG = {
 	AutoHopRatio = 0.75,         -- прыгать если занято меньше 75% мест (например < 30/40)
 	MinHopGain = 4,              -- минимум на сколько больше игроков должно быть на новом сервере
 	AutoHopInterval = 18,        -- интервал проверки более крупных серверов (сек)
-	SaveFile = "kairo_plaza_seller_v2.json",
+	SaveFile = "kairo_plaza_seller_v3.json",
 	BlockedRemotes = {
 		["Test Remotes [Don't Fire/Invoke Them Or You Will Be Kicked]"] = true,
 	},
@@ -576,8 +576,8 @@ local PRICES: { [string]: { n: string, r: string, v: number, sv: number } } = {
 	["Cameraman"] = { n = "Cameraman", r = "Uncommon", v = 1, sv = 15 },
 	["CarSpeakerman"] = { n = "Car Speakerman", r = "Uncommon", v = 1, sv = 15 },
 	["Pencilman"] = { n = "Pencilman", r = "Uncommon", v = 1, sv = 20000 },
-	["Speakerman"] = { n = "Speakerman", r = "Basic", v = 500000, sv = 0 },
-	["Drillman"] = { n = "Drillman", r = "Basic", v = 10000, sv = 25000 },
+	["Speakerman"] = { n = "Speakerman", r = "Basic", v = 25, sv = 0 },
+	["Drillman"] = { n = "Drillman", r = "Basic", v = 50, sv = 0 },
 	["EvilSpeakerman"] = { n = "Evil Speakerman", r = "Basic", v = 20, sv = 10000 },
 	["ToiletUnit"] = { n = "Toilet", r = "Basic", v = 5, sv = 25000 },
 	["Camerawoman"] = { n = "Camerawoman", r = "Basic", v = 1, sv = 15 },
@@ -1021,6 +1021,8 @@ end
 local function collectButtonsForTarget(obj: Instance, allowAncestor: boolean?): { GuiButton }
 	local list: { GuiButton } = {}
 	local seen: { [Instance]: boolean } = {}
+	local maxBtnW = allowAncestor and 720 or 220
+	local maxBtnH = allowAncestor and 260 or 220
 	local function addBtn(b: Instance?, maxW: number?, maxH: number?)
 		if b and b:IsA("GuiButton") and not seen[b] and isActuallyVisible(b) then
 			local w, h = b.AbsoluteSize.X, b.AbsoluteSize.Y
@@ -1030,15 +1032,15 @@ local function collectButtonsForTarget(obj: Instance, allowAncestor: boolean?): 
 			end
 		end
 	end
-	if obj:IsA("GuiButton") then addBtn(obj, 260, 260) end
+	if obj:IsA("GuiButton") then addBtn(obj, maxBtnW, maxBtnH) end
 	for _, d in ipairs(obj:GetDescendants()) do
 		if d:IsA("GuiButton") then
-			addBtn(d, 260, 260)
+			addBtn(d, maxBtnW, maxBtnH)
 		end
 	end
 	if allowAncestor then
 		local anc = obj:FindFirstAncestorWhichIsA("GuiButton")
-		if anc then addBtn(anc, 360, 180) end
+		if anc then addBtn(anc, maxBtnW, maxBtnH) end
 	end
 	table.sort(list, function(a, b)
 		return (a.AbsoluteSize.X * a.AbsoluteSize.Y) > (b.AbsoluteSize.X * b.AbsoluteSize.Y)
@@ -1066,20 +1068,20 @@ local function fireConnectionsOnSignal(sig: any, ...)
 	return fired
 end
 
-local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAncestor: boolean?): boolean
+local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAncestor: boolean?, allowMouseTap: boolean?): boolean
 	if not obj then return false end
 	local btns = collectButtonsForTarget(obj, allowAncestor ~= false)
 	local targetBtn: GuiButton? = btns[1]
+	local targetObj: GuiObject? = (targetBtn :: any) or (obj:IsA("GuiObject") and (obj :: GuiObject) or nil)
 	local cx, cy = 0, 0
-	if targetBtn then
-		cx = targetBtn.AbsolutePosition.X + targetBtn.AbsoluteSize.X * 0.5
-		cy = targetBtn.AbsolutePosition.Y + targetBtn.AbsoluteSize.Y * 0.5
-	elseif obj:IsA("GuiObject") then
-		cx = obj.AbsolutePosition.X + obj.AbsoluteSize.X * 0.5
-		cy = obj.AbsolutePosition.Y + obj.AbsoluteSize.Y * 0.5
+	if targetObj then
+		local sgParent = targetObj:FindFirstAncestorWhichIsA("ScreenGui")
+		local insetY = (sgParent and sgParent.IgnoreGuiInset) and 0 or GuiService:GetGuiInset().Y
+		cx = targetObj.AbsolutePosition.X + targetObj.AbsoluteSize.X * 0.5
+		cy = targetObj.AbsolutePosition.Y + targetObj.AbsoluteSize.Y * 0.5 + insetY
 	end
 
-	-- 1. Try GuiService.SelectedObject + Return (KeyCode 13) — verified TTD Marketplace method (never misses or clicks backdrop!)
+	-- 1. Try GuiService.SelectedObject + Return (KeyCode 13)
 	if targetBtn and VirtualInputManager and targetBtn.AbsoluteSize.X > 2 and targetBtn.AbsoluteSize.Y > 2 then
 		local prevSel = targetBtn.Selectable
 		pcall(function() targetBtn.Selectable = true end)
@@ -1097,7 +1099,7 @@ local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAnce
 		pcall(function() targetBtn.Selectable = prevSel end)
 		if verifyFn then
 			local t0 = os.clock()
-			while os.clock() - t0 < 0.30 do
+			while os.clock() - t0 < 0.25 do
 				if verifyFn() then return true end
 				task.wait(0.06)
 			end
@@ -1106,11 +1108,13 @@ local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAnce
 		end
 	end
 
-	-- 2. Fallback: getconnections on GuiButtons (never fire InputBegan on arbitrary backdrop!)
+	-- 2. Try getconnections on GuiButtons
 	if type(getconnections) == "function" then
 		for _, btn in ipairs(btns) do
 			fireConnectionsOnSignal(btn.Activated)
 			fireConnectionsOnSignal(btn.MouseButton1Click)
+			fireConnectionsOnSignal(btn.MouseButton1Down, cx, cy)
+			fireConnectionsOnSignal(btn.MouseButton1Up, cx, cy)
 			if verifyFn then
 				local t0 = os.clock()
 				while os.clock() - t0 < 0.25 do
@@ -1122,7 +1126,7 @@ local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAnce
 		if not verifyFn and #btns > 0 then return true end
 	end
 
-	-- 3. Fallback: firesignal on GuiButtons
+	-- 3. Try firesignal on GuiButtons
 	local okSig = false
 	if type(firesignal) == "function" then
 		for _, btn in ipairs(btns) do
@@ -1138,6 +1142,26 @@ local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAnce
 			end
 		end
 		if not verifyFn and okSig then return true end
+	end
+
+	-- 4. Optional mouse tap strictly for large isolated modal buttons (Confirm / Cancel)
+	if allowMouseTap and targetObj and VirtualInputManager and targetObj.AbsoluteSize.X > 40 and targetObj.AbsoluteSize.X <= 720 then
+		pcall(function()
+			VirtualInputManager:SendMouseMoveEvent(cx, cy, game)
+			task.wait(0.03)
+			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+			task.wait(0.05)
+			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+		end)
+		if verifyFn then
+			local t1 = os.clock()
+			while os.clock() - t1 < 0.45 do
+				if verifyFn() then return true end
+				task.wait(0.06)
+			end
+			return false
+		end
+		return true
 	end
 	return okSig
 end
@@ -1690,22 +1714,34 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		return false, "Could not open modal for " .. tostring(unit.name) .. " [" .. diag .. "]"
 	end
 
-	-- Verify unit wasn't accidentally a <1000 Gems unit if name resolved differently
+	-- Resolve actual opened unit in Sell Unit modal (never use mismatched search price!)
+	local effectiveUnit = unit
+	local activeName = modalName or unit.name
 	if modalName then
 		for id, info in pairs(PRICES) do
 			if info.n:lower() == modalName:lower() then
-				local checkVal = unit.shiny and ((info.sv > 0) and info.sv or info.v * 2.5) or info.v
-				if checkVal > 0 and checkVal < (tonumber(CONFIG.TrashGemThreshold) or 1000) then
+				local modalPrice, modalBase = computeListingPrice(id, info.r, unit.shiny)
+				if modalBase > 0 and modalBase < (tonumber(CONFIG.TrashGemThreshold) or 1000) then
 					if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end) end
 					if searchBox then setBoxText(searchBox, "") end
 					return false, "Skipped cheap unit (" .. modalName .. ")"
 				end
+				effectiveUnit = {
+					uid = unit.uid,
+					category = unit.category,
+					itemId = id,
+					name = info.n,
+					rarity = info.r,
+					shiny = unit.shiny,
+					price = modalPrice,
+					marketBase = modalBase,
+				}
 				break
 			end
 		end
 	end
 
-	local targetPrice = computeQuickPriceForModal(unit, lowestVal)
+	local targetPrice = computeQuickPriceForModal(effectiveUnit, lowestVal)
 	-- Type digits once into Sell For box without triple FocusLost reset
 	setBoxText(priceBox, tostring(targetPrice), true)
 	task.wait(0.12)
@@ -1724,15 +1760,15 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 
 	local okPut = clickGuiObj(putBtn, function()
 		return findSellUnitModal() == nil or findListingConfirmModal() ~= nil
-	end)
+	end, true, true)
 	if not okPut then
-		if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end) end
+		if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end, true, true) end
 		if searchBox then setBoxText(searchBox, "") end
 		return false, "Put on Sale did not trigger"
 	end
 
 	-- Handle second confirmation popup ("Listing Item: Are you sure you want to list ... for X gems? Confirm / Cancel")
-	local confDeadline = os.clock() + 1.2
+	local confDeadline = os.clock() + 1.5
 	local confModal, confBtn, confCancel, confGems = nil, nil, nil, nil
 	while os.clock() < confDeadline and not RUN.cancelled do
 		confModal, confBtn, confCancel, confGems = findListingConfirmModal()
@@ -1742,13 +1778,13 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 	if confModal and confBtn then
 		if confGems ~= nil and (confGems <= 0 or confGems < math.floor(targetPrice * 0.5)) then
 			if confCancel then
-				clickGuiObj(confCancel, function() return findListingConfirmModal() == nil end)
+				clickGuiObj(confCancel, function() return findListingConfirmModal() == nil end, true, true)
 			end
 			if searchBox then setBoxText(searchBox, "") end
 			return false, string.format("Safety Cancel: prompt showed %s gems (wanted %s)", tostring(confGems), formatCompact(targetPrice))
 		end
-		clickGuiObj(confBtn, function() return findListingConfirmModal() == nil end)
-		task.wait(0.20)
+		clickGuiObj(confBtn, function() return findListingConfirmModal() == nil end, true, true)
+		task.wait(0.25)
 	end
 
 	-- Wait briefly for counter X/10 to increment (re-grab gui in case tab reopened)
@@ -1771,9 +1807,9 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 	if searchBox then setBoxText(searchBox, "") end
 	local lowNote = lowestVal and ("lowest=" .. formatCompact(lowestVal)) or "lowest=N/A"
 	if confirmedSlot then
-		return true, string.format("Listed for %s Gems (%s)", formatCompact(targetPrice), lowNote)
+		return true, string.format("%s -> Listed %s Gems (%s)", activeName, formatCompact(targetPrice), lowNote)
 	end
-	return true, string.format("Submitted %s Gems (%s)", formatCompact(targetPrice), lowNote)
+	return true, string.format("%s -> Submitted %s Gems (%s)", activeName, formatCompact(targetPrice), lowNote)
 end
 
 local function executeListUnit(unit: any): (boolean, string)
