@@ -692,6 +692,9 @@ local S = {
 	lastFullGuiScanAt = 0,
 	antiAfkCount = 0,
 	lastAntiAfkAt = 0,
+	curListings = 0,
+	topListings = 0,
+	lastSrvPollAt = 0,
 	lastStatus = "Ready",
 }
 
@@ -3644,11 +3647,36 @@ local function isServerOnCooldown(jobId: string, now: number): boolean
 	return untilT ~= nil and untilT > now
 end
 
+local function pollServerListingsSummary(): (number, number)
+	local curListings, topListings = S.curListings or 0, S.topListings or 0
+	if not (S.framework and S.patchOk) then return curListings, topListings end
+	pcall(function()
+		local repMod = S.framework:WaitForModule("Replicate")
+		local srvRep = repMod and repMod:WaitForReplica("ServersManager_Servers")
+		local srvData = srvRep and srvRep:GetData()
+		local list = srvData and srvData.servers
+		if type(list) ~= "table" then return end
+		local cL, tL = 0, 0
+		for _, v in pairs(list) do
+			if type(v) == "table" and type(v.jobid) == "string" then
+				local lst = tonumber(v.listings or v.Listings or v.marketplace) or 0
+				if lst > tL then tL = lst end
+				if v.jobid == game.JobId and lst > cL then cL = lst end
+			end
+		end
+		curListings = cL
+		topListings = tL
+		S.curListings = cL
+		S.topListings = tL
+	end)
+	return curListings, topListings
+end
+
 local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { jobId: string, players: number, maxPlayers: number, listings: number, source: string, placeKind: string? } }, string?)
 	local curPlayers = #Players:GetPlayers()
 	local maxP = math.max(curPlayers + 1, Players.MaxPlayers or 40)
 	local now = os.clock()
-	local curListings = 0
+	local curListings, topListings = 0, 0
 	local byId: { [string]: { jobId: string, players: number, maxPlayers: number, listings: number, source: string, placeKind: string? } } = {}
 	local allById: { [string]: { jobId: string, players: number, maxPlayers: number, listings: number, source: string, placeKind: string? } } = {}
 
@@ -3665,10 +3693,14 @@ local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { job
 			if type(list) ~= "table" then return end
 
 			for _, v in pairs(list) do
-				if type(v) == "table" and type(v.jobid) == "string" and v.jobid == game.JobId then
-					curListings = math.max(curListings, tonumber(v.listings or v.Listings or v.marketplace) or 0)
+				if type(v) == "table" and type(v.jobid) == "string" then
+					local lst = tonumber(v.listings or v.Listings or v.marketplace) or 0
+					if lst > topListings then topListings = lst end
+					if v.jobid == game.JobId and lst > curListings then curListings = lst end
 				end
 			end
+			S.curListings = curListings
+			S.topListings = topListings
 
 			for _, v in pairs(list) do
 				if type(v) == "table" and type(v.jobid) == "string" and v.jobid ~= "" and v.jobid ~= game.JobId and not isServerOnCooldown(v.jobid, now) then
@@ -3682,10 +3714,12 @@ local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { job
 						source = "native",
 						placeKind = placeKind,
 					}
-					if allowFull and pc >= 1 then allById[v.jobid] = entry end
+					if allowFull and pc >= 1 and (curListings == 0 or lst > curListings) then
+						allById[v.jobid] = entry
+					end
 					local okServer = allowFull
-						and (pc >= 1 and (lst > 0 or pc >= math.max(1, math.floor(maxP * 0.50))))
-						or (pc < maxP and ((curListings > 0 and lst >= (curListings + 15)) or (curListings == 0 and pc >= (curPlayers + minGain))))
+						and (pc >= 1 and (curListings > 0 and lst > curListings or (curListings == 0 and (lst > 0 or pc >= math.max(1, math.floor(maxP * 0.50))))))
+						or (pc < maxP and ((curListings > 0 and lst >= (curListings + 6)) or (curListings == 0 and pc >= (curPlayers + minGain))))
 					if okServer then
 						byId[v.jobid] = entry
 					end
@@ -3694,8 +3728,8 @@ local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { job
 		end)
 	end
 
-	-- Source 2: Roblox Public Servers API fallback only when native ServersManager_Servers returned no candidates
-	if next(byId) == nil and (not allowFull or next(allById) == nil) then
+	-- Source 2: Roblox Public Servers API fallback only when no native list exists (never when curListings > 0!)
+	if curListings == 0 and next(byId) == nil and (not allowFull or next(allById) == nil) then
 		local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100", game.PlaceId)
 		local dec = httpGetJson(url)
 		if type(dec) == "table" and type(dec.data) == "table" then
@@ -3734,7 +3768,10 @@ local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { job
 		return a.players > b.players
 	end)
 	if #out == 0 then
-		return out, allowFull and "all top marketplace servers on brief cooldown" or string.format("current server already top (%d listings, %d plrs)", curListings, curPlayers)
+		if curListings > 0 and curListings >= topListings then
+			return out, string.format("Топ-1 по товару (%dL)", curListings)
+		end
+		return out, allowFull and string.format("Top >%dL full, retrying...", curListings) or string.format("No open server >%dL", curListings)
 	end
 	return out, nil
 end
@@ -3826,12 +3863,19 @@ local function toggleContinuousHop()
 			if updateUI then pcall(updateUI, true) end
 			dismissOkayPopupIfAny()
 
-			local candidates = findCrowdedServers(0, true)
+			local candidates, errMsg = findCrowdedServers(0, true)
 			if #candidates == 0 then
+				if S.curListings > 0 and S.curListings >= S.topListings then
+					S.continuousHop = false
+					S.hopping = false
+					logMsg(string.format("[HOP] Вы уже на Топ-1 сервере (%dL)", S.curListings))
+					if updateUI then pcall(updateUI, true) end
+					break
+				end
 				S.failedJobUntil = {}
-				logMsg("[HOP] Retrying top Marketplace servers...")
+				logMsg("[HOP] " .. tostring(errMsg or "Retrying top Marketplace servers..."))
 				local wt = 0
-				while wt < 1.0 and S.continuousHop and not RUN.cancelled do
+				while wt < 1.2 and S.continuousHop and not RUN.cancelled do
 					task.wait(0.15)
 					wt += 0.15
 				end
@@ -4604,6 +4648,10 @@ updateUI = function(skipStatsRefresh: boolean?)
 		S.lastStatsRefreshAt = os.clock()
 		refreshCurrencyStats()
 	end
+	if os.clock() - (S.lastSrvPollAt or 0) >= 3.0 then
+		S.lastSrvPollAt = os.clock()
+		pollServerListingsSummary()
+	end
 	local curP = #Players:GetPlayers()
 	local maxP = math.max(curP, Players.MaxPlayers or 40)
 
@@ -4612,7 +4660,10 @@ updateUI = function(skipStatsRefresh: boolean?)
 	coinsValLbl.Text = formatCompact(S.currentCoins)
 	coinsSubLbl.Text = "+" .. formatCompact(S.coinsEarned) .. " session"
 	boothValLbl.Text = string.format("%d / %d", S.listedCount, S.listedMaxSlots)
-	boothSubLbl.Text = string.format("%d/%d • %s", curP, maxP, S.atBooth and "SELL UI" or "IDLE")
+	local mktInfo = (S.curListings > 0)
+		and ((S.curListings >= S.topListings) and string.format("TOP1 %dL", S.curListings) or string.format("%d/%dL", S.curListings, S.topListings))
+		or (S.atBooth and "SELL UI" or "IDLE")
+	boothSubLbl.Text = string.format("%d/%d • %s", curP, maxP, mktInfo)
 	smoothSet(boothValLbl, { TextColor3 = S.atBooth and Color3.fromRGB(74, 222, 128) or C_TEXT }, 0.18)
 
 	local vvxTag = S.vvxCount > 0
