@@ -970,6 +970,24 @@ local function getListedUidSet(data: any): { [any]: boolean }
 	return set
 end
 
+local function stripRichText(s: any): string
+	return tostring(s or ""):gsub("<[^>]+>", ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function parseNumberAbbrev(raw: any): number?
+	local txt = stripRichText(raw):lower():gsub(",", ""):gsub("%s+", "")
+	if txt == "" or txt == "n/a" or txt:find("none", 1, true) then return nil end
+	local numStr, suf = txt:match("([%d%.]+)([kmb]?)")
+	if not numStr then return nil end
+	local v = tonumber(numStr)
+	if not v then return nil end
+	if suf == "k" then v *= 1e3
+	elseif suf == "m" then v *= 1e6
+	elseif suf == "b" then v *= 1e9
+	end
+	return math.floor(v)
+end
+
 local function normUnitName(s: any): string
 	return tostring(s or ""):gsub("<[^>]+>", ""):lower():gsub("^shiny%s+", ""):gsub("[%s%p]+", "")
 end
@@ -1460,24 +1478,6 @@ end
 -- ============================================================================
 -- MARKETPLACE / SELL UNITS UI AUTOMATION (Buy Units / Sell Units / Sell Unit)
 -- ============================================================================
-local function stripRichText(s: any): string
-	return tostring(s or ""):gsub("<[^>]+>", ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-end
-
-local function parseNumberAbbrev(raw: any): number?
-	local txt = stripRichText(raw):lower():gsub(",", ""):gsub("%s+", "")
-	if txt == "" or txt == "n/a" or txt:find("none", 1, true) then return nil end
-	local numStr, suf = txt:match("([%d%.]+)([kmb]?)")
-	if not numStr then return nil end
-	local v = tonumber(numStr)
-	if not v then return nil end
-	if suf == "k" then v *= 1e3
-	elseif suf == "m" then v *= 1e6
-	elseif suf == "b" then v *= 1e9
-	end
-	return math.floor(v)
-end
-
 local function isActuallyVisible(obj: Instance?): boolean
 	local cur: Instance? = obj
 	while cur do
