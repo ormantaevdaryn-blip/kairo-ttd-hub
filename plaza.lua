@@ -676,6 +676,7 @@ local S = {
 	vvxDupedCount = 0,
 	vvxSource = "local",
 	vvxLoading = false,
+	lastVvxSyncAt = 0,
 	busyListing = false,
 	unlistingAll = false,
 	relistingAll = false,
@@ -1136,6 +1137,7 @@ local function fetchVaultedLivePrices(forceDiscover: boolean?): (boolean, number
 	S.vvxLoading = false
 	local n = okFetch and tonumber(countRes) or 0
 	if n > 0 then
+		S.lastVvxSyncAt = os.clock()
 		logMsg(string.format("[VVX] Synced %d live prices (%d with Duped) from vaultedvaluesx.com", n, S.vvxDupedCount))
 		return true, n
 	end
@@ -1143,7 +1145,10 @@ local function fetchVaultedLivePrices(forceDiscover: boolean?): (boolean, number
 end
 
 local function computeListingPrice(itemId: string, rarity: string, shiny: boolean, duped: boolean?, unitName: string?): (number, number, string)
-	local p = PRICES[itemId]
+	local cleanLow = stripRichText(unitName or ""):lower():gsub("^shiny%s+", "")
+	local byName = (cleanLow ~= "") and PRICES_BY_LOWER_NAME[cleanLow] or nil
+	local p = PRICES[itemId] or (byName and byName.info or nil)
+	local effRarity = (rarity ~= "" and rarity) or (p and p.r) or ""
 	local lookupKey = normUnitName(unitName or (p and p.n) or itemId)
 	local live = S.liveVvxByNorm[lookupKey]
 
@@ -1191,12 +1196,46 @@ local function computeListingPrice(itemId: string, rarity: string, shiny: boolea
 	end
 
 	if base <= 0 then
-		base = CONFIG.FallbackByRarity[rarity] or 100
+		base = CONFIG.FallbackByRarity[effRarity] or 100
 		if shiny then base *= 2 end
 		if duped then base = math.floor(base * 0.45) end
 	end
 	local target = roundNaturalPrice(base * (tonumber(CONFIG.PriceMultiplier) or 0.95), tonumber(CONFIG.MinPrice) or 100)
 	return target, base, source
+end
+
+-- Check suspiciously cheap server price (< 50% of market) directly against live vaultedvaluesx.com
+local function verifySuspiciousServerPrice(
+	itemId: string?,
+	rarity: string?,
+	shiny: boolean?,
+	duped: boolean?,
+	unitName: string?,
+	curTarget: number?,
+	serverPrice: number?
+): (boolean, number, number)
+	local refTarget = math.max(tonumber(CONFIG.MinPrice) or 10, tonumber(curTarget) or 0)
+	local srv = tonumber(serverPrice) or 0
+	if srv <= 0 or refTarget <= 0 then
+		return false, refTarget, 0
+	end
+	local ratio = tonumber(CONFIG.CompMinFloorRatio) or 0.48
+	local susThreshold = math.floor(refTarget * math.max(0.45, math.min(0.65, ratio)))
+	if srv >= susThreshold then
+		return false, refTarget, 0
+	end
+
+	-- Suspiciously cheap! Verify against live ttd.vaultedvaluesx.com if cache isn't fresh
+	if S.vvxSource ~= "live" or (os.clock() - (S.lastVvxSyncAt or 0)) >= 90 then
+		fetchVaultedLivePrices(false)
+	end
+	local freshTarget, freshBase = computeListingPrice(tostring(itemId or ""), tostring(rarity or ""), shiny == true, duped == true, unitName)
+	local effTarget = math.max(tonumber(CONFIG.MinPrice) or 10, freshTarget > 0 and freshTarget or refTarget)
+	local freshFloor = math.floor(effTarget * math.max(0.45, math.min(0.65, ratio)))
+	if srv < freshFloor then
+		return true, effTarget, freshBase
+	end
+	return false, effTarget, freshBase
 end
 
 local function auditInventory(): ({ any }, { any })
@@ -2381,33 +2420,43 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 	end
 	local chosen: number = marketTarget
 
-	-- Match our own active min listing if no cheaper competitor exists; otherwise undercut competitor
+	-- Match our own active min listing if no cheaper competitor exists; otherwise undercut competitor (after website bait-price verification)
 	if serverLow and serverLow > 0 then
 		if serverIsOwnOnly and ownMin then
 			chosen = unit.duped and math.min(ownMin, marketTarget) or ownMin
 		elseif CONFIG.PriceMode == "beat_lowest" or serverLow < marketTarget then
-			local p: number
-			if CONFIG.UndercutMode == "flat_500" then
-				local dropAmt = (serverLow > (flat + minP)) and flat or (serverLow > 100 and 50 or 10)
-				p = math.max(minP, serverLow - dropAmt)
-			else
-				p = math.floor(serverLow * mult)
-				if p >= serverLow then p = serverLow - 1 end
-				if serverLow >= 1000 and p >= 100 then
-					p = math.floor(p / 10) * 10
-					if p >= serverLow then p = serverLow - 10 end
-				end
-				p = math.max(minP, p)
+			local isBait, freshTarget = verifySuspiciousServerPrice(unit.itemId, unit.rarity, unit.shiny, unit.duped, unit.name, marketTarget, serverLow)
+			if freshTarget > 0 then
+				marketTarget = freshTarget
 			end
-
-			if unit.duped then
-				-- Duped unit must never be listed above VaultedValuesX Duped market price
-				chosen = math.min(p, marketTarget)
-			elseif unit.shiny and (unit.marketBase or 0) > 0 and serverLow < math.floor((unit.marketBase :: number) * 0.25) then
-				-- Guard Shiny unit if server lowest only reflects cheap Regular copy
+			if isBait then
+				logMsg(string.format("[BAIT] %s %s < VVX (%s) -> цена с сайта %s",
+					tostring(unit.name), formatCompact(serverLow), formatCompact(marketTarget), formatCompact(marketTarget)))
 				chosen = marketTarget
 			else
-				chosen = p
+				local p: number
+				if CONFIG.UndercutMode == "flat_500" then
+					local dropAmt = (serverLow > (flat + minP)) and flat or (serverLow > 100 and 50 or 10)
+					p = math.max(minP, serverLow - dropAmt)
+				else
+					p = math.floor(serverLow * mult)
+					if p >= serverLow then p = serverLow - 1 end
+					if serverLow >= 1000 and p >= 100 then
+						p = math.floor(p / 10) * 10
+						if p >= serverLow then p = serverLow - 10 end
+					end
+					p = math.max(minP, p)
+				end
+
+				if unit.duped then
+					-- Duped unit must never be listed above VaultedValuesX Duped market price
+					chosen = math.min(p, marketTarget)
+				elseif unit.shiny and (unit.marketBase or 0) > 0 and serverLow < math.floor((unit.marketBase :: number) * 0.25) then
+					-- Guard Shiny unit if server lowest only reflects cheap Regular copy
+					chosen = marketTarget
+				else
+					chosen = p
+				end
 			end
 		end
 	elseif ownMin and ownMin > 0 then
@@ -3283,6 +3332,7 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 			local minSrv: number? = nil
 			local seenByPrice: { [number]: number } = {}
 			local wantNorm = normUnitName(q.name)
+			local siteTarget = computeListingPrice("", "", q.shiny, q.duped, q.name)
 			for _, card in ipairs(scroller:GetDescendants()) do
 				if (card:IsA("Frame") or card:IsA("GuiButton")) and isActuallyVisible(card) then
 					local sx, sy = card.AbsoluteSize.X, card.AbsoluteSize.Y
@@ -3324,12 +3374,16 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 						end
 
 						if not isOwnCard and matchesName and cardPrice > 0 and cardShiny == q.shiny and cardDuped == q.duped then
-							seenByPrice[cardPrice] = (seenByPrice[cardPrice] or 0) + 1
-							-- Only treat card as a competitor if strictly below our min price, OR more copies exist at this price than we listed
-							local ownAtPrice = q.ourCounts[cardPrice] or 0
-							if cardPrice < q.ourMinPrice or (cardPrice > q.ourMinPrice and seenByPrice[cardPrice] > ownAtPrice) then
-								if not minSrv or cardPrice < minSrv then
-									minSrv = cardPrice
+							local isBait, updTarget = verifySuspiciousServerPrice("", "", q.shiny, q.duped, q.name, siteTarget, cardPrice)
+							if updTarget > 0 then siteTarget = updTarget end
+							if not isBait then
+								seenByPrice[cardPrice] = (seenByPrice[cardPrice] or 0) + 1
+								-- Only treat card as a competitor if strictly below our min price, OR more copies exist at this price than we listed
+								local ownAtPrice = q.ourCounts[cardPrice] or 0
+								if cardPrice < q.ourMinPrice or (cardPrice > q.ourMinPrice and seenByPrice[cardPrice] > ownAtPrice) then
+									if not minSrv or cardPrice < minSrv then
+										minSrv = cardPrice
+									end
 								end
 							end
 						end
@@ -3375,7 +3429,12 @@ local function repriceStaleListings(gui: ScreenGui): number
 			end
 			local srvLow = getCachedServerLow(meta.name, meta.shiny, meta.duped)
 			if srvLow and srvLow > 0 and srvLow < meta.curPrice then
-				local compFloor = math.max(hardMin, roundNaturalPrice(meta.startPrice * compFloorRatio, hardMin))
+				local isBait, freshTarget = verifySuspiciousServerPrice(meta.itemId, "", meta.shiny, meta.duped, meta.name, meta.startPrice, srvLow)
+				if isBait then
+					S.serverLowestCache[serverPriceKey(meta.name, meta.shiny, meta.duped)] = nil
+					continue
+				end
+				local compFloor = math.max(hardMin, roundNaturalPrice(math.max(meta.startPrice, freshTarget) * compFloorRatio, hardMin))
 				local stepAmt = (srvLow > (flatUndercut + compFloor)) and flatUndercut or (srvLow > 100 and 50 or 10)
 				local nextP = math.max(compFloor, srvLow - stepAmt)
 				if nextP < meta.curPrice then
