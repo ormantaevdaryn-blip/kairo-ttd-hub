@@ -677,6 +677,7 @@ local S = {
 	vvxLoading = false,
 	busyListing = false,
 	unlistingAll = false,
+	relistingAll = false,
 	unlistProgress = "",
 	serverLowestCache = {} :: { [string]: { price: number, updatedAt: number, competitorAtOwn: boolean? } },
 	recentOwnSubmitted = {} :: { [string]: { price: number, at: number } },
@@ -3337,23 +3338,35 @@ local function repriceStaleListings(gui: ScreenGui): number
 	return (okRun and tonumber(countDropped)) or 0
 end
 
-local function unlistAllUnitsFromBooth()
-	if S.unlistingAll then
+local runAutoSellerLoop: (singlePassOnly: boolean?) -> ()
+
+local function unlistAllUnitsFromBooth(relistAfter: boolean?)
+	if S.unlistingAll or S.relistingAll then
 		S.unlistingAll = false
-		logMsg("[UNLIST] Остановка снятия с продажи...")
+		S.relistingAll = false
+		S.running = false
+		logMsg(relistAfter and "[RELIST] Остановка перевыставления..." or "[UNLIST] Остановка снятия с продажи...")
 		if updateUI then pcall(updateUI, true) end
 		return
 	end
 	if not S.ready then
-		logMsg("[UNLIST] Ожидание подключения MultiboxFramework...")
+		logMsg(relistAfter and "[RELIST] Ожидание подключения MultiboxFramework..." or "[UNLIST] Ожидание подключения MultiboxFramework...")
 		return
 	end
 	S.running = false
 	S.manualRun = false
 	S.unlistingAll = true
+	S.relistingAll = relistAfter == true
 	S.busyListing = true
 	S.boothTriggeredThisVisit = true
+	if relistAfter then
+		S.serverLowestCache = {}
+		S.priceOverrideByUid = {}
+		S.repriceHistory = {}
+		logMsg("[RELIST] Снимаю юнитов с продажи и перевыставляю под актуальный сервер...")
+	end
 
+	local completedCleanly = false
 	pcall(function()
 		dismissOkayPopupIfAny()
 		local gui = ensureSellUnitsTabOpen() or reopenMarketplaceBoothIfNeeded()
@@ -3466,12 +3479,30 @@ local function unlistAllUnitsFromBooth()
 		refreshCurrencyStats()
 		auditInventory()
 		logMsg(string.format("[UNLIST] Готово! Снято юнитов: %d | На продаже: %d", removedCount, S.listedCount))
+		completedCleanly = S.unlistingAll and not RUN.cancelled
 	end)
 
+	local shouldRelist = (relistAfter == true) and completedCleanly and S.relistingAll and not RUN.cancelled
 	S.unlistingAll = false
 	S.unlistProgress = ""
 	S.busyListing = false
 	S.boothTriggeredThisVisit = true
+	if updateUI then pcall(updateUI, false) end
+
+	if shouldRelist then
+		S.serverLowestCache = {}
+		S.recentOwnSubmitted = {}
+		S.lastServerScanAt = os.clock()
+		task.wait(0.8)
+		if S.relistingAll and not RUN.cancelled then
+			refreshCurrencyStats()
+			auditInventory()
+			logMsg("[RELIST] Выставляю юнитов заново под текущие цены сервера...")
+			S.running = true
+			pcall(runAutoSellerLoop, true)
+		end
+	end
+	S.relistingAll = false
 	if updateUI then pcall(updateUI, false) end
 end
 
@@ -3761,7 +3792,7 @@ local function groupSellListByName(sellList: { any }): { any }
 end
 
 -- Auto-Sell Loop: 1) Scan server Buy Units & reprice -> 2) Audit units -> 3) Sell <1K Gems trash -> 4) Quick-sell >=1K Gems
-local function runAutoSellerLoop(singlePassOnly: boolean?)
+runAutoSellerLoop = function(singlePassOnly: boolean?)
 	logMsg(string.format("Audit starting (%s, %s, step=%s)...",
 		CONFIG.Mode, CONFIG.PriceMode,
 		CONFIG.UndercutMode == "flat_500" and ("-" .. formatCompact(CONFIG.UndercutFlat)) or (math.floor(CONFIG.PriceMultiplier * 100) .. "%")))
@@ -4158,22 +4189,46 @@ local trashBtn, trashSt = makeSwitchBtn(row2, 0.00, 0.32, "<1K Coins: ON")
 local boothAutoBtn, boothAutoSt = makeSwitchBtn(row2, 0.34, 0.32, "Auto Booth: ON")
 local autoHopBtn, autoHopSt = makeSwitchBtn(row2, 0.68, 0.32, "AutoHop: ON")
 
--- Full-width "Снять с продажи" button
-local unlistAllBtn = Instance.new("TextButton", body)
-unlistAllBtn.Position = UDim2.fromOffset(12, 160)
-unlistAllBtn.Size = UDim2.new(1, -24, 0, 27)
+-- Split Row 3: "Снять с продажи" (49%) + "Перевыставить" (49%)
+local row3 = Instance.new("Frame", body)
+row3.Position = UDim2.fromOffset(12, 160)
+row3.Size = UDim2.new(1, -24, 0, 27)
+row3.BackgroundTransparency = 1
+
+local unlistAllBtn = Instance.new("TextButton", row3)
+unlistAllBtn.Position = UDim2.new(0.00, 0, 0, 0)
+unlistAllBtn.Size = UDim2.new(0.49, 0, 1, 0)
 unlistAllBtn.BackgroundColor3 = Color3.fromRGB(43, 24, 29)
 unlistAllBtn.TextColor3 = Color3.fromRGB(252, 165, 165)
 unlistAllBtn.Font = Enum.Font.GothamBold
 unlistAllBtn.TextSize = 10
 unlistAllBtn.Text = "Снять с продажи"
+unlistAllBtn.TextTruncate = Enum.TextTruncate.AtEnd
 Instance.new("UICorner", unlistAllBtn).CornerRadius = UDim.new(0, 7)
 local unlistSt = Instance.new("UIStroke", unlistAllBtn)
 unlistSt.Color = Color3.fromRGB(248, 113, 113)
 unlistSt.Thickness = 1
 unlistSt.Transparency = 0.45
 attachHoverTween(unlistAllBtn, function()
-	return S.unlistingAll and Color3.fromRGB(153, 27, 27) or Color3.fromRGB(43, 24, 29)
+	return (S.unlistingAll and not S.relistingAll) and Color3.fromRGB(153, 27, 27) or Color3.fromRGB(43, 24, 29)
+end)
+
+local relistAllBtn = Instance.new("TextButton", row3)
+relistAllBtn.Position = UDim2.new(0.51, 0, 0, 0)
+relistAllBtn.Size = UDim2.new(0.49, 0, 1, 0)
+relistAllBtn.BackgroundColor3 = Color3.fromRGB(20, 36, 54)
+relistAllBtn.TextColor3 = Color3.fromRGB(125, 211, 252)
+relistAllBtn.Font = Enum.Font.GothamBold
+relistAllBtn.TextSize = 10
+relistAllBtn.Text = "Перевыставить"
+relistAllBtn.TextTruncate = Enum.TextTruncate.AtEnd
+Instance.new("UICorner", relistAllBtn).CornerRadius = UDim.new(0, 7)
+local relistSt = Instance.new("UIStroke", relistAllBtn)
+relistSt.Color = C_CYAN
+relistSt.Thickness = 1
+relistSt.Transparency = 0.45
+attachHoverTween(relistAllBtn, function()
+	return S.relistingAll and Color3.fromRGB(14, 116, 144) or Color3.fromRGB(20, 36, 54)
 end)
 
 -- Compact Status Strip
@@ -4292,7 +4347,11 @@ hopNowBtn.MouseButton1Click:Connect(function()
 end)
 
 unlistAllBtn.MouseButton1Click:Connect(function()
-	task.spawn(unlistAllUnitsFromBooth)
+	task.spawn(unlistAllUnitsFromBooth, false)
+end)
+
+relistAllBtn.MouseButton1Click:Connect(function()
+	task.spawn(unlistAllUnitsFromBooth, true)
 end)
 
 syncVvxBtn.MouseButton1Click:Connect(function()
@@ -4379,10 +4438,17 @@ updateUI = function(skipStatsRefresh: boolean?)
 	startBtn.Text = S.running and "■  Stop Seller" or "▶  Start Seller"
 	startBtn.BackgroundColor3 = S.running and C_RED or C_GREEN
 
-	unlistAllBtn.Text = S.unlistingAll
-		and (S.unlistProgress ~= "" and S.unlistProgress or "Снимаю с продажи...")
+	unlistAllBtn.Text = (S.unlistingAll and not S.relistingAll)
+		and (S.unlistProgress ~= "" and S.unlistProgress or "Снимаю...")
 		or "Снять с продажи"
-	unlistAllBtn.BackgroundColor3 = S.unlistingAll and Color3.fromRGB(153, 27, 27) or Color3.fromRGB(43, 24, 29)
+	unlistAllBtn.BackgroundColor3 = (S.unlistingAll and not S.relistingAll)
+		and Color3.fromRGB(153, 27, 27) or Color3.fromRGB(43, 24, 29)
+
+	relistAllBtn.Text = S.relistingAll
+		and (S.unlistProgress ~= "" and S.unlistProgress or "Перевыставляю...")
+		or "Перевыставить"
+	relistAllBtn.BackgroundColor3 = S.relistingAll
+		and Color3.fromRGB(14, 116, 144) or Color3.fromRGB(20, 36, 54)
 
 	for i = 1, #logPool do
 		local lineLbl = logPool[i]
