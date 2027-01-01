@@ -1580,7 +1580,7 @@ local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAnce
 
 	-- 4. Optional mouse tap strictly if target is still visible, not verified yet, and NOT covered by our HUD
 	if allowMouseTap and targetObj and isActuallyVisible(targetObj) and (not verifyFn or not verifyFn())
-		and VirtualInputManager and targetObj.AbsoluteSize.X > 40 and targetObj.AbsoluteSize.X <= 720 then
+		and VirtualInputManager and targetObj.AbsoluteSize.X >= 14 and targetObj.AbsoluteSize.X <= 720 then
 		local cx, cy = getCenterScreen(targetObj)
 		if not isPointInOwnHud(cx, cy) then
 			pcall(function()
@@ -1990,6 +1990,8 @@ local function closeAuctionFrameIfOpen()
 	end)
 end
 
+local ensureSellUnitsTabOpen: () -> (ScreenGui?, number?, number?)
+
 local function reopenMarketplaceBoothIfNeeded(): ScreenGui?
 	closeAuctionFrameIfOpen()
 	local gui = findMarketplaceGui()
@@ -2005,7 +2007,7 @@ local function reopenMarketplaceBoothIfNeeded(): ScreenGui?
 			end
 		end)
 		task.wait(0.15)
-		gui = findMarketplaceGui()
+		gui = ensureSellUnitsTabOpen()
 		if gui then return gui end
 	end
 	local lobby = PlayerGui:FindFirstChild("Lobby")
@@ -2168,7 +2170,7 @@ local function getBoothSlotsFromUI(gui: ScreenGui?): (number?, number?)
 	return nil, nil
 end
 
-local function ensureSellUnitsTabOpen(): (ScreenGui?, number?, number?)
+ensureSellUnitsTabOpen = function(): (ScreenGui?, number?, number?)
 	closeAuctionFrameIfOpen()
 	local gui, sellTabBtn, forSaleLbl = findMarketplaceGui()
 	if not gui then return nil, nil, nil end
@@ -2959,7 +2961,7 @@ local function findRemoveConfirmModal(): (GuiObject?, GuiObject?, GuiObject?)
 	return nil, nil, nil
 end
 
-local function findRightForSaleSlotTargets(gui: ScreenGui): ({ { obj: GuiObject, price: number? } }, ScrollingFrame?)
+local function findRightForSaleSlotTargets(gui: ScreenGui): ({ { obj: GuiObject, btn: GuiObject?, price: number? } }, ScrollingFrame?)
 	local forSaleLbl: GuiObject? = nil
 	local yourUnitsLbl: GuiObject? = nil
 	local scanRoot = getMarketplaceRoot(gui)
@@ -2997,7 +2999,7 @@ local function findRightForSaleSlotTargets(gui: ScreenGui): ({ { obj: GuiObject,
 	end
 
 	local searchContainer: Instance = forSaleScroller or scanRoot
-	local candidates: { { obj: GuiObject, price: number?, y: number, x: number } } = {}
+	local candidates: { { obj: GuiObject, btn: GuiObject?, price: number?, y: number, x: number } } = {}
 	local seen: { [Instance]: boolean } = {}
 	for _, d in ipairs(searchContainer:GetDescendants()) do
 		if (d:IsA("GuiButton") or d:IsA("Frame")) and isActuallyVisible(d) then
@@ -3006,8 +3008,27 @@ local function findRightForSaleSlotTargets(gui: ScreenGui): ({ { obj: GuiObject,
 			if px >= splitX and py >= minY and sx >= 30 and sx <= 220 and sy >= 38 and sy <= 240 then
 				local foundPrice = 0
 				local blockedSlot = false
+				local rmBtn: GuiObject? = nil
+				local bestRmScore = -1e9
 				for _, sub in ipairs(d:GetDescendants()) do
-					if (sub:IsA("TextLabel") or sub:IsA("TextButton")) and sub.Visible then
+					if sub:IsA("GuiButton") and isActuallyVisible(sub) then
+						local bName = sub.Name:lower()
+						local bSx, bSy = sub.AbsoluteSize.X, sub.AbsoluteSize.Y
+						local sc = 0
+						if bName:find("remove", 1, true) or bName:find("cancel", 1, true) or bName:find("close", 1, true) or bName == "x" then
+							sc += 500
+						end
+						if sub.AbsolutePosition.X >= px + sx * 0.45 and sub.AbsolutePosition.Y <= py + sy * 0.45 then
+							sc += 200
+						end
+						if bSx >= 14 and bSx <= 48 and bSy >= 14 and bSy <= 48 then
+							sc += 100
+						end
+						if sc > bestRmScore then
+							bestRmScore = sc
+							rmBtn = sub :: GuiObject
+						end
+					elseif (sub:IsA("TextLabel") or sub:IsA("TextButton")) and sub.Visible then
 						local t = stripRichText(sub.Text)
 						local low = t:lower()
 						if low == "free" or low == "vip" or low == "premium" or low == "extra row"
@@ -3037,7 +3058,7 @@ local function findRightForSaleSlotTargets(gui: ScreenGui): ({ { obj: GuiObject,
 					end
 					if not pSeen then
 						seen[d] = true
-						table.insert(candidates, { obj = d :: GuiObject, price = foundPrice, y = py, x = px })
+						table.insert(candidates, { obj = d :: GuiObject, btn = rmBtn or (d :: GuiObject), price = foundPrice, y = py, x = px })
 					end
 				end
 			end
@@ -3050,21 +3071,21 @@ local function findRightForSaleSlotTargets(gui: ScreenGui): ({ { obj: GuiObject,
 	end)
 	local out = {}
 	for _, c in ipairs(candidates) do
-		table.insert(out, { obj = c.obj, price = c.price })
+		table.insert(out, { obj = c.obj, btn = c.btn, price = c.price })
 	end
 	return out, forSaleScroller
 end
 
 local function unlistSingleSlotViaUI(gui: ScreenGui, meta: any): (boolean, boolean)
 	local cdRetries = 0
-	for scrollPass = 0, 1 do
+	for scrollPass = 0, 2 do
 		if RUN.cancelled then break end
 		local okMsg, okKind = dismissOkayPopupIfAny()
 		if okMsg then
-			if okKind == "cooldown" and cdRetries < 3 then
+			if okKind == "cooldown" and cdRetries < 4 then
 				cdRetries += 1
-				local cd = math.min(4.0, (tonumber(CONFIG.PostListCooldown) or 2.4) + 0.4)
-				CONFIG.PostListCooldown = cd
+				local cd = math.min(4.0, (tonumber(CONFIG.PostUnlistCooldown) or 2.4) + 0.4)
+				CONFIG.PostUnlistCooldown = cd
 				logMsg(string.format("[CD] %s -> OK, waiting %.1fs...", tostring(okMsg), cd))
 				task.wait(cd)
 			end
@@ -3075,14 +3096,21 @@ local function unlistSingleSlotViaUI(gui: ScreenGui, meta: any): (boolean, boole
 		local sGui = ensureSellUnitsTabOpen()
 		if sGui then gui = sGui end
 		local _, _, fsCheck = findMarketplaceGui()
-		if not fsCheck then return false, cdRetries > 0 end
+		if not fsCheck then
+			gui = reopenMarketplaceBoothIfNeeded() or gui
+			sGui = ensureSellUnitsTabOpen()
+			if sGui then gui = sGui end
+			_, _, fsCheck = findMarketplaceGui()
+			if not fsCheck then return false, cdRetries > 0 end
+		end
 
 		local targets, forSaleScroller = findRightForSaleSlotTargets(gui)
-		if scrollPass == 1 and forSaleScroller then
+		if scrollPass > 0 and forSaleScroller then
 			pcall(function()
 				local maxY = math.max(0, forSaleScroller.AbsoluteCanvasSize.Y - forSaleScroller.AbsoluteWindowSize.Y)
 				if maxY > 10 then
-					forSaleScroller.CanvasPosition = Vector2.new(0, math.min(maxY, 180))
+					local wantY = (scrollPass == 1) and math.min(maxY, 180) or maxY
+					forSaleScroller.CanvasPosition = Vector2.new(0, wantY)
 				end
 			end)
 			task.wait(0.10)
@@ -3109,11 +3137,11 @@ local function unlistSingleSlotViaUI(gui: ScreenGui, meta: any): (boolean, boole
 					return true, false
 				end
 				local cand = ordered[tryIdx]
-				local hasDirectBtn = cand.obj:IsA("GuiButton") or (cand.obj:FindFirstChildWhichIsA("GuiButton", true) ~= nil)
-				clickGuiObj(cand.obj, function()
+				local clickTarget = cand.btn or cand.obj
+				clickGuiObj(clickTarget, function()
 					local stillListed = getListedUidSet(getReplicaData())[meta.uid] == true
 					return (not stillListed) or (findRemoveConfirmModal() ~= nil) or (findOkayPopup() ~= nil)
-				end, not hasDirectBtn, true)
+				end, true, true)
 
 				local rmDeadline = os.clock() + 1.10
 				while os.clock() < rmDeadline and not RUN.cancelled do
@@ -3435,8 +3463,27 @@ local function unlistAllUnitsFromBooth(relistAfter: boolean?)
 
 	local completedCleanly = false
 	pcall(function()
+		local function recoverSellUnitsGui(): ScreenGui?
+			for _ = 1, 6 do
+				if not S.unlistingAll or RUN.cancelled then return nil end
+				dismissOkayPopupIfAny()
+				closeAllBlockingModals(0.30)
+				local g = ensureSellUnitsTabOpen() or reopenMarketplaceBoothIfNeeded()
+				if g then
+					local _, _, fsVis = findMarketplaceGui()
+					if fsVis then return g end
+					ensureSellUnitsTabOpen()
+					task.wait(0.12)
+					g, _, fsVis = findMarketplaceGui()
+					if g and fsVis then return g end
+				end
+				task.wait(0.25)
+			end
+			return nil
+		end
+
 		dismissOkayPopupIfAny()
-		local gui = ensureSellUnitsTabOpen() or reopenMarketplaceBoothIfNeeded()
+		local gui = recoverSellUnitsGui()
 		if not gui then
 			logMsg("[UNLIST] Откройте окно стойки (Sell Units), чтобы снять лоты")
 			return
@@ -3445,9 +3492,10 @@ local function unlistAllUnitsFromBooth(relistAfter: boolean?)
 		refreshCurrencyStats()
 		S.recentOwnSubmitted = {}
 		local removedCount = 0
-		local passGuard = 0
-		while S.unlistingAll and not RUN.cancelled and passGuard < 25 do
-			passGuard += 1
+		local totalAttempts = 0
+		local failStreak = 0
+		while S.unlistingAll and not RUN.cancelled and totalAttempts < 90 do
+			totalAttempts += 1
 			refreshCurrencyStats()
 
 			local remaining = {}
@@ -3456,23 +3504,14 @@ local function unlistAllUnitsFromBooth(relistAfter: boolean?)
 			end
 			table.sort(remaining, function(a, b) return (a.order or 0) < (b.order or 0) end)
 
-			local activeGui = ensureSellUnitsTabOpen() or reopenMarketplaceBoothIfNeeded()
-			if not activeGui then
-				logMsg("[UNLIST] Окно стойки закрыто")
+			if #remaining == 0 then
+				completedCleanly = S.unlistingAll and not RUN.cancelled
 				break
 			end
-			local _, _, fsVisible = findMarketplaceGui()
-			if not fsVisible then
-				ensureSellUnitsTabOpen()
-				task.wait(0.15)
-				activeGui, _, fsVisible = findMarketplaceGui()
-				if not activeGui or not fsVisible then
-					logMsg("[UNLIST] Не активна вкладка Sell Units, прерываю во избежание лишних кликов")
-					break
-				end
-			end
 
-			if #remaining == 0 then
+			local activeGui = recoverSellUnitsGui()
+			if not activeGui then
+				logMsg("[UNLIST] Окно стойки закрыто, останавливаюсь")
 				break
 			end
 
@@ -3480,9 +3519,11 @@ local function unlistAllUnitsFromBooth(relistAfter: boolean?)
 			if updateUI then pcall(updateUI, true) end
 
 			local meta = remaining[1]
-			local okRm = unlistSingleSlotViaUI(activeGui, meta)
+			local beforeListedTotal = #remaining
+			local okRm, hitCd = unlistSingleSlotViaUI(activeGui, meta)
 			if not okRm then
-				-- Fallback: click first visible occupied right-side slot directly if price matching missed it
+				activeGui = recoverSellUnitsGui() or activeGui
+				-- Fallback: click first visible occupied right-side slot's (X) button directly
 				local targets, scroller = findRightForSaleSlotTargets(activeGui)
 				if #targets == 0 and scroller then
 					pcall(function()
@@ -3494,7 +3535,8 @@ local function unlistAllUnitsFromBooth(relistAfter: boolean?)
 				end
 				if #targets > 0 then
 					local beforeCount = S.listedCount
-					clickGuiObj(targets[1].obj, function()
+					local fbTarget = targets[1].btn or targets[1].obj
+					clickGuiObj(fbTarget, function()
 						return findRemoveConfirmModal() ~= nil or findOkayPopup() ~= nil
 					end, true, true)
 					local dLine = os.clock() + 1.0
@@ -3504,9 +3546,9 @@ local function unlistAllUnitsFromBooth(relistAfter: boolean?)
 							clickGuiObj(rmY, function() return findRemoveConfirmModal() == nil end, true, true)
 							break
 						end
-						if findOkayPopup() then
-							dismissOkayPopupIfAny()
-							reopenMarketplaceBoothIfNeeded()
+						local _, pKind = dismissOkayPopupIfAny()
+						if pKind then
+							if pKind == "cooldown" then hitCd = true end
 							break
 						end
 						task.wait(0.08)
@@ -3523,15 +3565,20 @@ local function unlistAllUnitsFromBooth(relistAfter: boolean?)
 				end
 			end
 
-			if okRm then
+			refreshCurrencyStats()
+			if okRm or S.listedCount < beforeListedTotal then
 				removedCount += 1
+				failStreak = 0
 				S.priceOverrideByUid[meta.uid] = nil
 				logMsg(string.format("[UNLIST] Снят: %s (%s Gems)", meta.name, formatCompact(meta.curPrice)))
 			else
-				logMsg(string.format("[UNLIST] Не удалось снять %s, пробую следующий...", meta.name))
-				-- Wait briefly before retrying remaining
-				task.wait(0.4)
-				if passGuard >= 15 then break end
+				failStreak += 1
+				logMsg(string.format("[UNLIST] Повтор снятия %s (попытка %d/8)...", meta.name, failStreak))
+				if failStreak >= 8 then
+					logMsg("[UNLIST] Не удалось снять лот после 8 попыток, останавливаюсь")
+					break
+				end
+				task.wait(hitCd and 1.2 or 0.5)
 			end
 
 			local cdWait = tonumber(CONFIG.PostUnlistCooldown) or 1.9
@@ -3546,7 +3593,9 @@ local function unlistAllUnitsFromBooth(relistAfter: boolean?)
 		refreshCurrencyStats()
 		auditInventory()
 		logMsg(string.format("[UNLIST] Готово! Снято юнитов: %d | На продаже: %d", removedCount, S.listedCount))
-		completedCleanly = S.unlistingAll and not RUN.cancelled
+		if S.listedCount == 0 and S.unlistingAll and not RUN.cancelled then
+			completedCleanly = true
+		end
 	end)
 
 	local shouldRelist = (relistAfter == true) and completedCleanly and S.relistingAll and not RUN.cancelled
