@@ -3648,10 +3648,11 @@ local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { job
 	local curPlayers = #Players:GetPlayers()
 	local maxP = math.max(curPlayers + 1, Players.MaxPlayers or 40)
 	local now = os.clock()
+	local curListings = 0
 	local byId: { [string]: { jobId: string, players: number, maxPlayers: number, listings: number, source: string, placeKind: string? } } = {}
 	local allById: { [string]: { jobId: string, players: number, maxPlayers: number, listings: number, source: string, placeKind: string? } } = {}
 
-	-- Source 1: Game's native ServersManager_Servers replica
+	-- Source 1: Game's native ServersManager_Servers replica (provides live Marketplace `listings` count!)
 	if S.framework and S.patchOk then
 		pcall(function()
 			local repMod = S.framework:WaitForModule("Replicate")
@@ -3664,21 +3665,28 @@ local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { job
 			if type(list) ~= "table" then return end
 
 			for _, v in pairs(list) do
+				if type(v) == "table" and type(v.jobid) == "string" and v.jobid == game.JobId then
+					curListings = math.max(curListings, tonumber(v.listings or v.Listings or v.marketplace) or 0)
+				end
+			end
+
+			for _, v in pairs(list) do
 				if type(v) == "table" and type(v.jobid) == "string" and v.jobid ~= "" and v.jobid ~= game.JobId and not isServerOnCooldown(v.jobid, now) then
 					local pc = tonumber(v.players) or 0
+					local lst = tonumber(v.listings or v.Listings or v.marketplace) or 0
 					local entry = {
 						jobId = v.jobid,
 						players = pc,
 						maxPlayers = maxP,
-						listings = tonumber(v.listings) or 0,
+						listings = lst,
 						source = "native",
 						placeKind = placeKind,
 					}
 					if allowFull and pc >= 1 then allById[v.jobid] = entry end
-					local okCount = allowFull
-						and (pc >= math.max(1, math.floor(maxP * 0.65)))
-						or (pc < maxP and pc >= (curPlayers + minGain))
-					if okCount then
+					local okServer = allowFull
+						and (pc >= 1 and (lst > 0 or pc >= math.max(1, math.floor(maxP * 0.50))))
+						or (pc < maxP and ((curListings > 0 and lst >= (curListings + 15)) or (curListings == 0 and pc >= (curPlayers + minGain))))
+					if okServer then
 						byId[v.jobid] = entry
 					end
 				end
@@ -3686,9 +3694,8 @@ local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { job
 		end)
 	end
 
-	-- Source 2: Roblox Public Servers API (sorted descending so full/overcrowded servers come first)
-	local needApi = allowFull or (next(byId) == nil)
-	if needApi then
+	-- Source 2: Roblox Public Servers API fallback only when native ServersManager_Servers returned no candidates
+	if next(byId) == nil and (not allowFull or next(allById) == nil) then
 		local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100", game.PlaceId)
 		local dec = httpGetJson(url)
 		if type(dec) == "table" and type(dec.data) == "table" then
@@ -3721,12 +3728,13 @@ local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { job
 	for _, entry in pairs(chosenMap) do
 		table.insert(out, entry)
 	end
+	-- Prioritize highest Marketplace listings count first, then players count
 	table.sort(out, function(a, b)
-		if a.players ~= b.players then return a.players > b.players end
-		return a.listings > b.listings
+		if a.listings ~= b.listings then return a.listings > b.listings end
+		return a.players > b.players
 	end)
 	if #out == 0 then
-		return out, allowFull and "all full servers on brief cooldown" or string.format("no server bigger than %d (+%d)", curPlayers, minGain)
+		return out, allowFull and "all top marketplace servers on brief cooldown" or string.format("current server already top (%d listings, %d plrs)", curListings, curPlayers)
 	end
 	return out, nil
 end
@@ -3753,19 +3761,19 @@ local function hopToLargerServer(forceNow: boolean)
 	local curPlayers = #Players:GetPlayers()
 	local minGain = forceNow and 1 or (tonumber(CONFIG.MinHopGain) or 4)
 	S.hopping = true
-	logMsg(string.format("[HOP] Searching bigger server (now %d/%d)...", curPlayers, Players.MaxPlayers or 40))
+	logMsg(string.format("[HOP] Searching top Marketplace server (now %d/%d)...", curPlayers, Players.MaxPlayers or 40))
 
 	local candidates, err = findCrowdedServers(minGain, false)
 	local best = candidates[1]
 	if not best then
 		S.hopping = false
-		logMsg("[HOP] " .. tostring(err or "Current server is already top populated"))
+		logMsg("[HOP] " .. tostring(err or "Current server is already top marketplace"))
 		return
 	end
 
 	local queued = queueSelfOnTeleport()
-	logMsg(string.format("[HOP] Jumping -> %d/%d players (%s%s)...",
-		best.players, best.maxPlayers, best.source, queued and ", auto-reload queued" or ""))
+	logMsg(string.format("[HOP] Jumping -> %d listings | %d/%d players (%s%s)...",
+		best.listings, best.players, best.maxPlayers, best.source, queued and ", auto-reload queued" or ""))
 	local failConn: RBXScriptConnection? = nil
 	failConn = TeleportService.TeleportInitFailed:Connect(function(_, result)
 		S.failedJobUntil[best.jobId] = os.clock() + 30
@@ -3799,7 +3807,7 @@ local function toggleContinuousHop()
 	if S.continuousHop then
 		S.continuousHop = false
 		S.hopping = false
-		logMsg("[HOP] Stopped continuous crowded-server hop")
+		logMsg("[HOP] Stopped continuous marketplace server hop")
 		if updateUI then pcall(updateUI, true) end
 		return
 	end
@@ -3809,7 +3817,7 @@ local function toggleContinuousHop()
 	S.hopAttempt = 0
 	S.failedJobUntil = {}
 	local queued = queueSelfOnTeleport()
-	logMsg("[HOP] Continuous crowded-server hop ON" .. (queued and " (auto-reload queued)" or ""))
+	logMsg("[HOP] Continuous top-Marketplace hop ON" .. (queued and " (auto-reload queued)" or ""))
 	if updateUI then pcall(updateUI, true) end
 
 	task.spawn(function()
@@ -3821,7 +3829,7 @@ local function toggleContinuousHop()
 			local candidates = findCrowdedServers(0, true)
 			if #candidates == 0 then
 				S.failedJobUntil = {}
-				logMsg("[HOP] Retrying top full servers...")
+				logMsg("[HOP] Retrying top Marketplace servers...")
 				local wt = 0
 				while wt < 1.0 and S.continuousHop and not RUN.cancelled do
 					task.wait(0.15)
@@ -3832,8 +3840,8 @@ local function toggleContinuousHop()
 
 			local best = candidates[1]
 			S.failedJobUntil[best.jobId] = os.clock() + 10
-			logMsg(string.format("[HOP #%d] Trying full/crowded %d/%d (%s)...",
-				S.hopAttempt, best.players, best.maxPlayers, best.source))
+			logMsg(string.format("[HOP #%d] Trying %d listings | %d/%d (%s)...",
+				S.hopAttempt, best.listings, best.players, best.maxPlayers, best.source))
 
 			local attemptDone = false
 			local failConn: RBXScriptConnection? = nil
@@ -4825,16 +4833,12 @@ task.spawn(function()
 				task.wait(1.5)
 			end
 		end)
-		-- Auto-Hop watcher: only hops if server is below AutoHopRatio, idle (no active booth/slots), and a significantly larger server exists
+		-- Auto-Hop watcher: hops when idle (no active booth/slots) to a server with higher Marketplace listings
 		task.spawn(function()
 			task.wait(4.0)
 			while not RUN.cancelled do
 				if CONFIG.AutoHopEnabled and not S.hopping and not S.running and not S.atBooth and S.listedCount == 0 then
-					local curP = #Players:GetPlayers()
-					local maxP = math.max(curP + 1, Players.MaxPlayers or 40)
-					if curP < math.floor(maxP * (tonumber(CONFIG.AutoHopRatio) or 0.75)) then
-						hopToLargerServer(false)
-					end
+					hopToLargerServer(false)
 				end
 				task.wait(tonumber(CONFIG.AutoHopInterval) or 18)
 			end
