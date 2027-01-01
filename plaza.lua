@@ -687,6 +687,7 @@ local S = {
 	vvxLoading = false,
 	lastVvxSyncAt = 0,
 	lastBaitFetchAttemptAt = 0,
+	lastSiteFetchNoServerAt = 0,
 	busyListing = false,
 	unlistingAll = false,
 	relistingAll = false,
@@ -1237,6 +1238,9 @@ local function computeListingPrice(itemId: string, rarity: string, shiny: boolea
 	local effRarity = (rarity ~= "" and rarity) or (p and p.r) or ""
 	local lookupKey = normUnitName(unitName or (p and p.n) or itemId)
 	local live = S.liveVvxByNorm[lookupKey]
+		or (p and p.n and S.liveVvxByNorm[normUnitName(p.n)])
+		or (itemId ~= "" and S.liveVvxByNorm[normUnitName(itemId)])
+		or nil
 
 	local v = (live and live.v > 0 and live.v) or (p and p.v or 0)
 	local dv = (live and live.dv or 0)
@@ -1958,27 +1962,41 @@ local function scanGuiForSellUnitModal(gui: ScreenGui, preferredName: string?): 
 			end
 		end
 	end
-	if putBtn and lowestTitle then
+	if putBtn then
 		local modal: Instance? = putBtn.Parent
 		while modal and modal ~= gui do
-			if lowestTitle:IsDescendantOf(modal) then
+			local hasPriceHint = (lowestTitle and lowestTitle:IsDescendantOf(modal))
+			if not hasPriceHint then
+				for _, d in ipairs(modal:GetDescendants()) do
+					if d:IsA("TextLabel") and d.Visible then
+						local lt = stripRichText(d.Text):lower()
+						if lt == "sell for" or lt == "sell unit" or lt:find("lowest", 1, true) then
+							hasPriceHint = true
+							break
+						end
+					end
+				end
+			end
+			if hasPriceHint then
 				local box = findSellForPriceBox(modal)
 				if box then
 					local lowestVal: number? = nil
-					local bestDist = 9999
-					local ltY = lowestTitle.AbsolutePosition.Y
-					local ltX = lowestTitle.AbsolutePosition.X + lowestTitle.AbsoluteSize.X * 0.5
-					for _, lbl in ipairs(modal:GetDescendants()) do
-						if lbl:IsA("TextLabel") and lbl ~= lowestTitle and isActuallyVisible(lbl) then
-							local txt = stripRichText(lbl.Text)
-							local dy = lbl.AbsolutePosition.Y - ltY
-							local dx = math.abs((lbl.AbsolutePosition.X + lbl.AbsoluteSize.X * 0.5) - ltX)
-							if dy >= 5 and dy <= 90 and dx < 120 then
-								local parsed = parseNumberAbbrev(txt)
-								if parsed or txt:lower() == "n/a" or txt:find("no", 1, true) then
-									if dy < bestDist then
-										bestDist = dy
-										lowestVal = parsed
+					if lowestTitle and lowestTitle:IsDescendantOf(modal) then
+						local bestDist = 9999
+						local ltY = lowestTitle.AbsolutePosition.Y
+						local ltX = lowestTitle.AbsolutePosition.X + lowestTitle.AbsoluteSize.X * 0.5
+						for _, lbl in ipairs(modal:GetDescendants()) do
+							if lbl:IsA("TextLabel") and lbl ~= lowestTitle and isActuallyVisible(lbl) then
+								local txt = stripRichText(lbl.Text)
+								local dy = lbl.AbsolutePosition.Y - ltY
+								local dx = math.abs((lbl.AbsolutePosition.X + lbl.AbsoluteSize.X * 0.5) - ltX)
+								if dy >= 5 and dy <= 90 and dx < 120 then
+									local parsed = parseNumberAbbrev(txt)
+									if parsed or txt:lower() == "n/a" or txt:find("no", 1, true) then
+										if dy < bestDist then
+											bestDist = dy
+											lowestVal = parsed
+										end
 									end
 								end
 							end
@@ -2685,6 +2703,19 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 	elseif ownMin and ownMin > 0 then
 		-- Server lowest temporarily missing/N/A: keep consistent with our existing booth price
 		chosen = unit.duped and math.min(ownMin, marketTarget) or ownMin
+	else
+		-- Unit is NOT listed on this server at all -> fetch fresh price directly from vaultedvaluesx.com & list at site value
+		local nowC = os.clock()
+		if (S.vvxSource ~= "live" or (nowC - (S.lastVvxSyncAt or 0)) > 180) and (nowC - (S.lastSiteFetchNoServerAt or 0)) >= 20 then
+			S.lastSiteFetchNoServerAt = nowC
+			fetchVaultedLivePrices(false)
+		end
+		local _, siteBase, siteSrc = computeListingPrice(tostring(unit.itemId or ""), tostring(unit.rarity or ""), unit.shiny == true, unit.duped == true, unit.name)
+		if siteBase > 0 then
+			chosen = math.max(minP, roundNaturalPrice(siteBase, minP))
+			logMsg(string.format("[VVX] Нет на сервере -> %s: цена с сайта %s Gems (%s)",
+				tostring(unit.name), formatCompact(chosen), tostring(siteSrc)))
+		end
 	end
 
 	-- Duplicate copies of the exact same unit must never list higher than our own lowest active listing
@@ -4669,6 +4700,10 @@ runAutoSellerLoop = function(singlePassOnly: boolean?)
 		CONFIG.Mode, CONFIG.PriceMode,
 		CONFIG.UndercutMode == "flat_500" and ("-" .. formatCompact(CONFIG.UndercutFlat)) or (math.floor(CONFIG.PriceMultiplier * 100) .. "%")))
 	while (S.running or singlePassOnly) and not RUN.cancelled do
+		if S.vvxSource ~= "live" and (os.clock() - (S.lastSiteFetchNoServerAt or 0)) >= 20 then
+			S.lastSiteFetchNoServerAt = os.clock()
+			fetchVaultedLivePrices(false)
+		end
 		if CONFIG.Mode == "booth" and CONFIG.PriceMode == "beat_lowest" then
 			local guiNow = findMarketplaceGui()
 			if guiNow then
