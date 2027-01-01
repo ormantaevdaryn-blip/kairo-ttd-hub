@@ -1151,14 +1151,19 @@ local DIGIT_KEYCODES: { [string]: Enum.KeyCode } = {
 
 local function setBoxText(box: TextBox, val: string, useKeystrokes: boolean?)
 	local prevSel = box.Selectable
-	pcall(function() box.Selectable = true end)
+	local prevClear = box.ClearTextOnFocus
+	pcall(function()
+		box.Selectable = true
+		box.ClearTextOnFocus = false
+	end)
 	pcall(function() GuiService.SelectedObject = box end)
 	pcall(function() box:CaptureFocus() end)
-	task.wait(0.05)
+	task.wait(0.06)
 
 	if useKeystrokes and VirtualInputManager then
 		box.Text = ""
-		for _ = 1, 4 do
+		task.wait(0.02)
+		for _ = 1, 3 do
 			pcall(function()
 				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Backspace, false, game)
 				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Backspace, false, game)
@@ -1171,33 +1176,28 @@ local function setBoxText(box: TextBox, val: string, useKeystrokes: boolean?)
 			if kc then
 				pcall(function()
 					VirtualInputManager:SendKeyEvent(true, kc, false, game)
-					task.wait(0.015)
+					task.wait(0.02)
 					VirtualInputManager:SendKeyEvent(false, kc, false, game)
 				end)
 			end
 		end
-		task.wait(0.03)
+		task.wait(0.05)
 	end
 
-	if stripRichText(box.Text) ~= val then
+	-- Only overwrite Text if digits don't already match (preserves game auto-formatting like "17,500")
+	local curDigits = stripRichText(box.Text):gsub("%D+", "")
+	if (useKeystrokes and curDigits ~= val) or (not useKeystrokes and stripRichText(box.Text) ~= val) then
 		box.Text = val
-		task.wait(0.03)
+		task.wait(0.04)
 	end
-	if type(getconnections) == "function" then
-		pcall(function()
-			fireConnectionsOnSignal(box:GetPropertyChangedSignal("Text"))
-		end)
-	end
+
+	-- Single clean ReleaseFocus (avoid triple-firing FocusLost which can reset internal price state!)
 	pcall(function() box:ReleaseFocus(true) end)
-	if type(getconnections) == "function" then
-		fireConnectionsOnSignal(box.FocusLost, true)
-	end
-	if type(firesignal) == "function" then
-		pcall(firesignal, box.FocusLost, true)
-	end
+	task.wait(0.08)
 	pcall(function()
 		if GuiService.SelectedObject == box then GuiService.SelectedObject = nil end
 		box.Selectable = prevSel
+		box.ClearTextOnFocus = prevClear
 	end)
 end
 
@@ -1706,13 +1706,20 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 	end
 
 	local targetPrice = computeQuickPriceForModal(unit, lowestVal)
-	-- Use keystroke typing into Sell For box so game TextChanged/FocusLost updates internal price variable
+	-- Type digits once into Sell For box without triple FocusLost reset
 	setBoxText(priceBox, tostring(targetPrice), true)
-	task.wait(0.10)
+	task.wait(0.12)
 	local typedNum = tonumber((stripRichText(priceBox.Text):gsub("%D+", "")))
 	if not typedNum or typedNum <= 0 then
-		setBoxText(priceBox, tostring(targetPrice), true)
+		priceBox.Text = tostring(targetPrice)
+		if type(firesignal) == "function" then pcall(firesignal, priceBox.FocusLost, true) end
 		task.wait(0.10)
+		typedNum = tonumber((stripRichText(priceBox.Text):gsub("%D+", "")))
+		if not typedNum or typedNum <= 0 then
+			if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end) end
+			if searchBox then setBoxText(searchBox, "") end
+			return false, "Price stayed 0 in Sell For box"
+		end
 	end
 
 	local okPut = clickGuiObj(putBtn, function()
