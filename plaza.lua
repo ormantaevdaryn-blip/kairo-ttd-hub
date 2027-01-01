@@ -1675,11 +1675,26 @@ local function setBoxText(box: TextBox, val: string, useKeystrokes: boolean?)
 	end)
 	pcall(function() GuiService.SelectedObject = box end)
 	pcall(function() box:CaptureFocus() end)
-	task.wait(0.04)
+	task.wait(0.05)
 
 	if useKeystrokes and VirtualInputManager then
+		local okFoc, isFoc = pcall(function() return box:IsFocused() end)
+		if (not okFoc or not isFoc) and isActuallyVisible(box) then
+			local cx, cy = getCenterScreen(box)
+			if not isPointInOwnHud(cx, cy) then
+				pcall(function()
+					VirtualInputManager:SendMouseMoveEvent(cx, cy, game)
+					task.wait(0.02)
+					VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+					task.wait(0.03)
+					VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+				end)
+				pcall(function() box:CaptureFocus() end)
+				task.wait(0.05)
+			end
+		end
 		box.Text = ""
-		task.wait(0.015)
+		task.wait(0.02)
 		for _ = 1, 2 do
 			pcall(function()
 				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Backspace, false, game)
@@ -1692,22 +1707,25 @@ local function setBoxText(box: TextBox, val: string, useKeystrokes: boolean?)
 			if kc then
 				pcall(function()
 					VirtualInputManager:SendKeyEvent(true, kc, false, game)
-					task.wait(0.01)
+					task.wait(0.012)
 					VirtualInputManager:SendKeyEvent(false, kc, false, game)
 				end)
 			end
 		end
-		task.wait(0.025)
+		task.wait(0.04)
 	end
 
 	local curDigits = stripRichText(box.Text):gsub("%D+", "")
 	if (useKeystrokes and curDigits ~= val) or (not useKeystrokes and stripRichText(box.Text) ~= val) then
 		box.Text = val
-		task.wait(0.03)
+		task.wait(0.04)
 	end
 
 	pcall(function() box:ReleaseFocus(true) end)
-	task.wait(0.05)
+	if useKeystrokes and type(firesignal) == "function" then
+		pcall(firesignal, box.FocusLost, true)
+	end
+	task.wait(0.06)
 	pcall(function()
 		if GuiService.SelectedObject == box then GuiService.SelectedObject = nil end
 		box.Selectable = prevSel
@@ -2675,6 +2693,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 
 	local orderPos = 1
 	local cdRetries = 0
+	local priceRetries = 0
 	while orderPos <= #tryOrder do
 		if RUN.cancelled then break end
 		local cardIdx = tryOrder[orderPos]
@@ -2707,15 +2726,24 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 
 		if okOpen then
 			openedModal, priceBox, putBtn, cancelBtn, lowestVal, modalName, modalShiny, modalDuped = findSellUnitModal()
-			if openedModal and lowestVal == nil then
-				for _ = 1, 3 do
-					task.wait(0.05)
-					local m2, b2, p2, c2, lv2, mn2, ms2, md2 = findSellUnitModal()
-					if m2 then
-						openedModal, priceBox, putBtn, cancelBtn, modalName, modalShiny, modalDuped = m2, b2, p2, c2, mn2, ms2, md2
-						if lv2 ~= nil then
-							lowestVal = lv2
-							break
+			if openedModal then
+				-- Give SellUnitModal brief settle time so priceBox focus & Lowest Price finish populating
+				task.wait(0.08)
+				local m2, b2, p2, c2, lv2, mn2, ms2, md2 = findSellUnitModal()
+				if m2 then
+					openedModal, priceBox, putBtn, cancelBtn, modalName, modalShiny, modalDuped = m2, b2, p2, c2, mn2, ms2, md2
+					if lv2 ~= nil then lowestVal = lv2 end
+				end
+				if lowestVal == nil then
+					for _ = 1, 2 do
+						task.wait(0.06)
+						local m3, b3, p3, c3, lv3, mn3, ms3, md3 = findSellUnitModal()
+						if m3 then
+							openedModal, priceBox, putBtn, cancelBtn, modalName, modalShiny, modalDuped = m3, b3, p3, c3, mn3, ms3, md3
+							if lv3 ~= nil then
+								lowestVal = lv3
+								break
+							end
 						end
 					end
 				end
@@ -2847,6 +2875,12 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			if confGems ~= nil and (confGems <= 0 or confGems < math.floor(targetPrice * 0.5)) then
 				if confCancel then
 					clickGuiObj(confCancel, function() return findListingConfirmModal() == nil end, true, true)
+				end
+				if priceRetries < 2 then
+					priceRetries += 1
+					closeAllBlockingModals(0.35)
+					task.wait(0.12)
+					continue -- retry typing price on the SAME unit instead of jumping to another!
 				end
 				return false, string.format("Safety Cancel: prompt showed %s gems (wanted %s)", tostring(confGems), formatCompact(targetPrice))
 			end
@@ -4172,20 +4206,29 @@ local function toggleContinuousHop()
 	end)
 end
 
--- Group units by display name so duplicate copies stay contiguous and Search isn't thrashing
+-- Group units by display name sorted strictly from highest value down to cheapest
 local function groupSellListByName(sellList: { any }): { any }
 	local groups: { [string]: { maxPrice: number, items: { any } } } = {}
 	local groupArr: { { maxPrice: number, items: { any } } } = {}
 	for _, u in ipairs(sellList) do
 		local key = u.name or u.itemId or tostring(u.uid)
+		local rankPrice = math.max(tonumber(u.price) or 0, tonumber(u.marketBase) or 0)
 		local g = groups[key]
 		if not g then
-			g = { maxPrice = u.price or 0, items = {} }
+			g = { maxPrice = rankPrice, items = {} }
 			groups[key] = g
 			table.insert(groupArr, g)
 		end
-		if (u.price or 0) > g.maxPrice then g.maxPrice = u.price or 0 end
+		if rankPrice > g.maxPrice then g.maxPrice = rankPrice end
 		table.insert(g.items, u)
+	end
+	for _, g in ipairs(groupArr) do
+		table.sort(g.items, function(a, b)
+			local pa = math.max(tonumber(a.price) or 0, tonumber(a.marketBase) or 0)
+			local pb = math.max(tonumber(b.price) or 0, tonumber(b.marketBase) or 0)
+			if pa ~= pb then return pa > pb end
+			return tostring(a.uid) < tostring(b.uid)
+		end)
 	end
 	table.sort(groupArr, function(a, b)
 		if a.maxPrice ~= b.maxPrice then
@@ -4203,7 +4246,7 @@ local function groupSellListByName(sellList: { any }): { any }
 	return flat
 end
 
--- Auto-Sell Loop: 1) Scan server Buy Units & reprice -> 2) Audit units -> 3) Sell <1K Gems trash -> 4) Quick-sell >=1K Gems
+-- Auto-Sell Loop: 1) Scan server Buy Units & reprice -> 2) Audit -> 3) Quick-sell most expensive first -> 4) Sell <1K Gems trash for Coins
 runAutoSellerLoop = function(singlePassOnly: boolean?)
 	logMsg(string.format("Audit starting (%s, %s, step=%s)...",
 		CONFIG.Mode, CONFIG.PriceMode,
@@ -4226,12 +4269,8 @@ runAutoSellerLoop = function(singlePassOnly: boolean?)
 		local sellList = groupSellListByName(rawSellList)
 		local estMarketSum = 0
 		for _, u in ipairs(sellList) do estMarketSum += u.price end
-		logMsg(string.format("[AUDIT] Trash (<1K): %d -> Coins | QuickSell (>=1K): %d (~%s Gems)",
-			#trashList, #sellList, formatCompact(estMarketSum)))
-
-		if CONFIG.SellTrashForCoins and #trashList > 0 then
-			sellTrashUnitsForCoins(trashList)
-		end
+		logMsg(string.format("[AUDIT] Expensive (>=1K): %d (~%s Gems) | Cheap (<1K): %d",
+			#sellList, formatCompact(estMarketSum), #trashList))
 
 		if (S.running or singlePassOnly) and #sellList > 0 then
 			if CONFIG.Mode == "booth" then
@@ -4302,6 +4341,9 @@ runAutoSellerLoop = function(singlePassOnly: boolean?)
 					task.wait(CONFIG.DelayBetweenLists)
 				end
 			end
+		end
+		if (S.running or singlePassOnly) and CONFIG.SellTrashForCoins and #trashList > 0 then
+			sellTrashUnitsForCoins(trashList)
 		end
 		if updateUI then pcall(updateUI, false) end
 		if singlePassOnly and not S.manualRun then break end
