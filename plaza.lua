@@ -2339,7 +2339,7 @@ local function getOwnListingPriceInfo(name: string?, shiny: boolean?, duped: boo
 		end
 	end
 	local rec = S.recentOwnSubmitted[targetKey]
-	if rec and (os.clock() - rec.at) <= 20 and rec.price > 0 then
+	if rec and (os.clock() - rec.at) <= 180 and rec.price > 0 then
 		if not priceCounts[rec.price] then
 			priceCounts[rec.price] = 1
 			totalOwn += 1
@@ -2376,14 +2376,10 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 	end
 	local chosen: number = marketTarget
 
-	-- Undercut server price if Beat Low mode OR if server price is lower than our intended/market price
+	-- Match our own active min listing if no cheaper competitor exists; otherwise undercut competitor
 	if serverLow and serverLow > 0 then
 		if serverIsOwnOnly and ownMin then
-			if CONFIG.PriceMode == "beat_lowest" then
-				chosen = unit.duped and math.min(ownMin, marketTarget) or ownMin
-			else
-				chosen = marketTarget
-			end
+			chosen = unit.duped and math.min(ownMin, marketTarget) or ownMin
 		elseif CONFIG.PriceMode == "beat_lowest" or serverLow < marketTarget then
 			local p: number
 			if CONFIG.UndercutMode == "flat_500" then
@@ -2409,6 +2405,14 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 				chosen = p
 			end
 		end
+	elseif ownMin and ownMin > 0 then
+		-- Server lowest temporarily missing/N/A: keep consistent with our existing booth price
+		chosen = unit.duped and math.min(ownMin, marketTarget) or ownMin
+	end
+
+	-- Duplicate copies of the exact same unit must never list higher than our own lowest active listing
+	if ownMin and ownMin > 0 then
+		chosen = math.min(chosen, ownMin)
 	end
 
 	local ov = unit and unit.uid and S.priceOverrideByUid[unit.uid] or nil
@@ -2636,6 +2640,19 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 
 		if okOpen then
 			openedModal, priceBox, putBtn, cancelBtn, lowestVal, modalName, modalShiny, modalDuped = findSellUnitModal()
+			if openedModal and lowestVal == nil then
+				for _ = 1, 3 do
+					task.wait(0.05)
+					local m2, b2, p2, c2, lv2, mn2, ms2, md2 = findSellUnitModal()
+					if m2 then
+						openedModal, priceBox, putBtn, cancelBtn, modalName, modalShiny, modalDuped = m2, b2, p2, c2, mn2, ms2, md2
+						if lv2 ~= nil then
+							lowestVal = lv2
+							break
+						end
+					end
+				end
+			end
 		end
 		if not openedModal or not priceBox or not putBtn then
 			local diag = string.format("cards=%d #%d %s %.0fx%.0f", #cards, cardIdx, card.ClassName, card.AbsoluteSize.X, card.AbsoluteSize.Y)
@@ -2656,8 +2673,8 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			end
 		end
 
-		local realShiny = (modalShiny == true) or (unit.shiny == true and modalShiny == nil)
-		local realDuped = (modalDuped == true) or (unit.duped == true and modalDuped == nil)
+		local realShiny = (modalShiny == true) or (unit.shiny == true)
+		local realDuped = (modalDuped == true) or (unit.duped == true)
 		local effectiveUnit = unit
 		local activeName = modalName or unit.name
 		if modalName or (realShiny ~= unit.shiny) or (realDuped ~= unit.duped) then
@@ -2831,8 +2848,13 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		end
 		S.skipCardRefs[card] = unit.name
 		S.lastCardsSnapshot[unit.name] = { count = #cards, usedIdx = cardIdx }
-		S.recentOwnSubmitted[serverPriceKey(activeName, realShiny, realDuped)] = {
-			price = targetPrice,
+		local subKey = serverPriceKey(activeName, realShiny, realDuped)
+		local prevSub = S.recentOwnSubmitted[subKey]
+		local minSubPrice = (prevSub and (os.clock() - prevSub.at) <= 180 and prevSub.price > 0)
+			and math.min(prevSub.price, targetPrice)
+			or targetPrice
+		S.recentOwnSubmitted[subKey] = {
+			price = minSubPrice,
 			at = os.clock(),
 		}
 
