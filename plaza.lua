@@ -1355,29 +1355,75 @@ local function ensureSellUnitsTabOpen(): (ScreenGui?, number?, number?)
 	return gui, u, m
 end
 
-local function findLeftUnitsScrollerAndSearch(gui: ScreenGui): (ScrollingFrame?, TextBox?)
-	local scroller: ScrollingFrame? = nil
-	local bestScrollArea = 0
-	local leftThreshold = gui.AbsoluteSize.X * 0.55
-	if leftThreshold <= 0 then leftThreshold = 500 end
-	for _, d in ipairs(gui:GetDescendants()) do
-		if d:IsA("ScrollingFrame") and isActuallyVisible(d) then
-			if d.AbsolutePosition.X < leftThreshold then
-				local area = d.AbsoluteSize.X * d.AbsoluteSize.Y
-				if area > bestScrollArea and area > 10000 then
-					bestScrollArea = area
-					scroller = d
-				end
+local function hasUnsafeRobuxOrLockText(inst: Instance): boolean
+	for _, d in ipairs(inst:GetDescendants()) do
+		if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+			local t = stripRichText(d.Text):lower()
+			if t:find("robux", 1, true) or t:find("r$", 1, true)
+				or t:find("row 1", 1, true) or t:find("row 2", 1, true)
+				or t:find("row 3", 1, true) or t:find("row 4", 1, true) or t:find("row 5", 1, true) then
+				return true
 			end
 		end
 	end
+	if inst:IsA("TextLabel") or inst:IsA("TextButton") then
+		local t = stripRichText((inst :: TextLabel).Text):lower()
+		if t:find("robux", 1, true) or t:find("r$", 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function findLeftUnitsScrollerAndSearch(gui: ScreenGui): (ScrollingFrame?, TextBox?)
+	local yourUnitsLbl: GuiObject? = nil
+	local forSaleLbl: GuiObject? = nil
 	local searchBox: TextBox? = nil
+
 	for _, d in ipairs(gui:GetDescendants()) do
-		if d:IsA("TextBox") and isActuallyVisible(d) then
+		if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+			local raw = d.Text
+			if type(raw) == "string" and #raw >= 8 and #raw <= 32 and isActuallyVisible(d) then
+				local t = stripRichText(raw):lower()
+				if t == "your units" then
+					yourUnitsLbl = d :: GuiObject
+				elseif t:find("your units for sale", 1, true) then
+					forSaleLbl = d :: GuiObject
+				end
+			end
+		elseif d:IsA("TextBox") and d.Visible and isActuallyVisible(d) then
 			local ph = stripRichText(d.PlaceholderText):lower()
-			if ph:find("search", 1, true) or d.Name:lower():find("search", 1, true) or d.AbsolutePosition.X < leftThreshold then
+			local nm = d.Name:lower()
+			if ph:find("search", 1, true) or nm:find("search", 1, true) then
 				searchBox = d
-				break
+			end
+		end
+	end
+
+	local scroller: ScrollingFrame? = nil
+	local bestScore = -1e9
+	local splitX = forSaleLbl and forSaleLbl.AbsolutePosition.X
+		or (yourUnitsLbl and (yourUnitsLbl.AbsolutePosition.X + yourUnitsLbl.AbsoluteSize.X + 80))
+		or (gui.AbsoluteSize.X * 0.45)
+
+	for _, d in ipairs(gui:GetDescendants()) do
+		if d:IsA("ScrollingFrame") and d.Visible and isActuallyVisible(d) then
+			local cx = d.AbsolutePosition.X + d.AbsoluteSize.X * 0.5
+			local area = d.AbsoluteSize.X * d.AbsoluteSize.Y
+			if area > 10000 and cx < splitX and not hasUnsafeRobuxOrLockText(d) then
+				local score = area
+				if searchBox then
+					local sCx = searchBox.AbsolutePosition.X + searchBox.AbsoluteSize.X * 0.5
+					score -= math.abs(cx - sCx) * 200
+				end
+				if yourUnitsLbl then
+					local yCx = yourUnitsLbl.AbsolutePosition.X + yourUnitsLbl.AbsoluteSize.X * 0.5
+					score -= math.abs(cx - yCx) * 200
+				end
+				if score > bestScore then
+					bestScore = score
+					scroller = d
+				end
 			end
 		end
 	end
@@ -1396,22 +1442,24 @@ local function getCardClickTargets(scroller: ScrollingFrame): { GuiObject }
 		return false
 	end
 
-	-- Pass 1: Look for card-sized GuiButtons anywhere inside scroller (handles nested Grid frames)
+	-- Pass 1: Strict nearly-square GuiButtons inside left Your Units scroller (excludes wide 131x44 Robux buttons)
 	for _, d in ipairs(scroller:GetDescendants()) do
 		if d:IsA("GuiButton") and isActuallyVisible(d) then
 			local sx, sy = d.AbsoluteSize.X, d.AbsoluteSize.Y
-			if sx >= 42 and sx <= 190 and sy >= 42 and sy <= 190 and not hasCardAncestorInList(d) then
+			if sx >= 44 and sx <= 155 and sy >= 44 and sy <= 155 and math.abs(sx - sy) <= 24
+				and not hasCardAncestorInList(d) and not hasUnsafeRobuxOrLockText(d) then
 				seen[d] = true
 				table.insert(out, d)
 			end
 		end
 	end
-	-- Pass 2: If cards are Frames/ImageLabels with InputBegan instead of GuiButtons
+	-- Pass 2: Nearly-square Frame/ImageLabel cards if no square GuiButtons exist
 	if #out == 0 then
 		for _, d in ipairs(scroller:GetDescendants()) do
 			if (d:IsA("Frame") or d:IsA("ImageLabel")) and isActuallyVisible(d) then
 				local sx, sy = d.AbsoluteSize.X, d.AbsoluteSize.Y
-				if sx >= 48 and sx <= 190 and sy >= 48 and sy <= 190 and not hasCardAncestorInList(d) then
+				if sx >= 48 and sx <= 155 and sy >= 48 and sy <= 155 and math.abs(sx - sy) <= 24
+					and not hasCardAncestorInList(d) and not hasUnsafeRobuxOrLockText(d) then
 					seen[d] = true
 					table.insert(out, d :: GuiObject)
 				end
