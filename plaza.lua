@@ -658,6 +658,8 @@ local S = {
 	lastSellCount = 0,
 	cachedMpGui = nil :: ScreenGui?,
 	cachedMpRoot = nil :: GuiObject?,
+	cachedBigNotif = nil :: GuiObject?,
+	cachedBigNotifAt = 0,
 	cachedSlotLabel = nil :: TextLabel?,
 	skipCardRefs = {} :: { [Instance]: string },
 	lastCardsSnapshot = {} :: { [string]: { count: number, usedIdx: number } },
@@ -1068,7 +1070,7 @@ local SKIP_LOBBY_CHILDREN: { [string]: boolean } = {
 	Inventory = true, Trading = true, TradeFrame = true, Clans = true, Settings = true,
 	Codes = true, Gifts = true, Quests = true, Index = true, BattlePass = true,
 	HUD = true, TopBar = true, BottomBar = true, SideBar = true, SideButtons = true,
-	Hotbar = true, Chat = true, Notifications = true, Achievements = true,
+	Hotbar = true, Chat = true, Achievements = true,
 }
 
 local function getMarketplaceRoot(gui: ScreenGui): Instance
@@ -1520,6 +1522,35 @@ local function findListingConfirmModal(): (GuiObject?, GuiObject?, GuiObject?, n
 	return nil, nil, nil, nil
 end
 
+local function getBigNotificationObj(): GuiObject?
+	local cached = S.cachedBigNotif
+	if cached and cached.Parent then
+		return cached
+	end
+	if os.clock() - (S.cachedBigNotifAt or 0) < 2.0 then
+		return nil
+	end
+	S.cachedBigNotifAt = os.clock()
+	local lobby = PlayerGui:FindFirstChild("Lobby")
+	if lobby then
+		local bn = lobby:FindFirstChild("BigNotification", true)
+		if bn and bn:IsA("GuiObject") then
+			S.cachedBigNotif = bn
+			return bn
+		end
+	end
+	for _, gui in ipairs(PlayerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Name ~= GUI_NAME and gui ~= lobby then
+			local bn = gui:FindFirstChild("BigNotification", true)
+			if bn and bn:IsA("GuiObject") then
+				S.cachedBigNotif = bn
+				return bn
+			end
+		end
+	end
+	return nil
+end
+
 local function findOkayPopup(): (GuiObject?, GuiObject?, string?, string?)
 	local function classifyMsg(low: string): string
 		if low:find("cooldown", 1, true) or low:find("slow down", 1, true)
@@ -1532,6 +1563,44 @@ local function findOkayPopup(): (GuiObject?, GuiObject?, string?, string?)
 			return "already_listed"
 		end
 		return "other"
+	end
+
+	-- 0. O(1) Direct match for TTD's BigNotifyHandler (BigNotification -> Buttons.OkButton.Btn)
+	local bn = getBigNotificationObj()
+	if bn and isActuallyVisible(bn) then
+		local msgLbl = bn:FindFirstChild("NotificationMessage", true)
+		local msgText = (msgLbl and msgLbl:IsA("TextLabel")) and stripRichText(msgLbl.Text) or "Notification"
+		local buttonsFrame = bn:FindFirstChild("Buttons")
+		local okBtn: GuiObject? = nil
+		if buttonsFrame then
+			for _, name in ipairs({ "OkButton", "YesButton", "Button1" }) do
+				local f = buttonsFrame:FindFirstChild(name)
+				if f and f:IsA("GuiObject") and f.Visible then
+					local b = f:FindFirstChild("Btn") or f:FindFirstChildWhichIsA("GuiButton") or f
+					if b and b:IsA("GuiObject") then
+						okBtn = b
+						break
+					end
+				end
+			end
+			if not okBtn then
+				for _, child in ipairs(buttonsFrame:GetChildren()) do
+					if child:IsA("GuiObject") and child.Visible then
+						local b = child:FindFirstChild("Btn") or child:FindFirstChildWhichIsA("GuiButton") or child
+						if b and b:IsA("GuiObject") then
+							okBtn = b
+							break
+						end
+					end
+				end
+			end
+		end
+		if not okBtn then
+			okBtn = bn:FindFirstChildWhichIsA("GuiButton", true) :: GuiObject?
+		end
+		if okBtn then
+			return bn, okBtn, msgText, classifyMsg(msgText:lower())
+		end
 	end
 
 	local function scanRoot(root: Instance, stopAt: Instance): (GuiObject?, GuiObject?, string?, string?)
@@ -1563,7 +1632,7 @@ local function findOkayPopup(): (GuiObject?, GuiObject?, string?, string?)
 		if okBtn and msgText then
 			local p: Instance? = okBtn.Parent
 			while p and p ~= stopAt do
-				if p:IsA("GuiObject") and p.AbsoluteSize.X > 150 and p.AbsoluteSize.Y > 85 and msgText then
+				if p:IsA("GuiObject") and p.AbsoluteSize.X > 150 and p.AbsoluteSize.Y > 85 then
 					return p :: GuiObject, okBtn, msgText, bestKind
 				end
 				p = p.Parent
@@ -1591,11 +1660,39 @@ local function findOkayPopup(): (GuiObject?, GuiObject?, string?, string?)
 	return nil, nil, nil, nil
 end
 
+local function reopenMarketplaceBoothIfNeeded(): ScreenGui?
+	local gui = findMarketplaceGui()
+	if gui then return gui end
+	-- Try native UIFramesManager first (BigNotify hides MarketplaceFrame temporarily)
+	if S.framework then
+		pcall(function()
+			local gfm = S.framework:WaitForModule("GuiFramesManager")
+			local mgr = gfm and gfm:WaitForManager("UIFramesManager")
+			if mgr and type(mgr.OpenFrame) == "function" then
+				pcall(mgr.OpenFrame, mgr, "MarketplaceFrame")
+				pcall(mgr.OpenFrame, mgr, "Marketplace")
+			end
+		end)
+		task.wait(0.15)
+		gui = findMarketplaceGui()
+		if gui then return gui end
+	end
+	local lobby = PlayerGui:FindFirstChild("Lobby")
+	local mpFrame = lobby and lobby:FindFirstChild("MarketplaceFrame")
+	if lobby and lobby:IsA("ScreenGui") and lobby.Enabled and mpFrame and mpFrame:IsA("GuiObject") then
+		mpFrame.Visible = true
+		task.wait(0.15)
+		gui = ensureSellUnitsTabOpen()
+		if gui then return gui end
+	end
+	return nil
+end
+
 local function dismissOkayPopupIfAny(): (string?, string?)
 	local p, b, msg, kind = findOkayPopup()
 	if p and b then
 		clickGuiObj(b, function() return findOkayPopup() == nil end, true, true)
-		task.wait(0.08)
+		task.wait(0.12)
 		return msg, kind
 	end
 	return nil, nil
@@ -1875,12 +1972,14 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 	return chosen
 end
 
-local function closeAllBlockingModals(maxWait: number?)
+local function closeAllBlockingModals(maxWait: number?): boolean
+	local closedOkay = false
 	local deadline = os.clock() + (maxWait or 0.85)
 	while os.clock() < deadline and not RUN.cancelled do
 		local okP = findOkayPopup()
 		if okP then
 			dismissOkayPopupIfAny()
+			closedOkay = true
 			task.wait(0.05)
 			continue
 		end
@@ -1898,6 +1997,7 @@ local function closeAllBlockingModals(maxWait: number?)
 		end
 		break
 	end
+	return closedOkay
 end
 
 local function cardsSignature(cards: { GuiObject }): string
@@ -1978,9 +2078,13 @@ local function isCardLockedOrKnownMismatch(card: GuiObject, unit: any): boolean
 end
 
 local function listSingleUnitViaUI(unit: any): (boolean, string)
-	closeAllBlockingModals(0.70)
+	local hadOkayPopup = closeAllBlockingModals(0.70)
 
 	local gui, usedBefore = ensureSellUnitsTabOpen()
+	if not gui and hadOkayPopup then
+		reopenMarketplaceBoothIfNeeded()
+		gui, usedBefore = ensureSellUnitsTabOpen()
+	end
 	if not gui then
 		return false, "Open the Booth (Buy/Sell Units window) first"
 	end
@@ -2032,6 +2136,27 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			task.wait(0.20)
 			w += 0.20
 		end
+		reopenMarketplaceBoothIfNeeded()
+		gui = ensureSellUnitsTabOpen() or gui
+		local newSc = findLeftUnitsScrollerAndSearch(gui)
+		if newSc then scroller = newSc; cards = getCardClickTargets(scroller) end
+	end
+
+	local function refreshAfterAlreadyListedPopup()
+		reopenMarketplaceBoothIfNeeded()
+		gui = ensureSellUnitsTabOpen() or gui
+		if gui then
+			local sc, sb = findLeftUnitsScrollerAndSearch(gui)
+			if sc then
+				scroller = sc
+				if sb and unit.name and normUnitName(sb.Text) ~= normUnitName(unit.name) then
+					local prevSig = cardsSignature(getCardClickTargets(scroller))
+					setBoxText(sb, unit.name)
+					waitForSearchSettle(scroller, prevSig)
+				end
+				cards = getCardClickTargets(scroller)
+			end
+		end
 	end
 
 	local orderPos = 1
@@ -2061,6 +2186,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 				continue -- retry SAME card without advancing
 			end
 			S.skipCardRefs[card] = unit.name
+			refreshAfterAlreadyListedPopup()
 			orderPos += 1
 			continue
 		end
@@ -2141,6 +2267,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 				continue
 			end
 			S.skipCardRefs[card] = unit.name
+			refreshAfterAlreadyListedPopup()
 			orderPos += 1
 			continue
 		end
@@ -2172,6 +2299,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 				continue
 			end
 			S.skipCardRefs[card] = unit.name
+			refreshAfterAlreadyListedPopup()
 			orderPos += 1
 			continue
 		end
@@ -2190,7 +2318,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 				return false, string.format("Safety Cancel: prompt showed %s gems (wanted %s)", tostring(confGems), formatCompact(targetPrice))
 			end
 			clickGuiObj(confBtn, function() return findListingConfirmModal() == nil or findOkayPopup() ~= nil end, true, true)
-			task.wait(0.10)
+			task.wait(0.12)
 		end
 
 		local afterConfirmMsg, afterConfirmKind = dismissOkayPopupIfAny()
@@ -2201,17 +2329,18 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 				continue
 			end
 			S.skipCardRefs[card] = unit.name
+			refreshAfterAlreadyListedPopup()
 			orderPos += 1
 			continue
 		end
 
-		-- Strictly wait until transaction completes (modals closed AND slot or replica confirmed)
-		local deadline = os.clock() + 2.00
+		-- Wait up to 2.2s until transaction completes OR BigNotification error appears
+		local deadline = os.clock() + 2.20
 		local confirmedSlot = false
 		while os.clock() < deadline and not RUN.cancelled do
 			if findOkayPopup() then break end
-			local curGui = findMarketplaceGui() or gui
-			local uNow, mNow = getBoothSlotsFromUI(curGui)
+			local curGui = findMarketplaceGui()
+			local uNow, mNow = curGui and getBoothSlotsFromUI(curGui)
 			if uNow and mNow then
 				S.listedCount = uNow
 				S.listedMaxSlots = mNow
@@ -2221,6 +2350,11 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			if modalsGone and ((uNow and uNow > usedBefore) or listedNow) then
 				confirmedSlot = true
 				break
+			end
+			-- If MarketplaceFrame disappeared without slot confirmation, BigNotify likely fired right behind it -> give 0.25s to catch it
+			if not curGui and modalsGone and not confirmedSlot then
+				task.wait(0.18)
+				if findOkayPopup() then break end
 			end
 			task.wait(0.08)
 		end
@@ -2233,11 +2367,16 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 				continue
 			end
 			S.skipCardRefs[card] = unit.name
+			refreshAfterAlreadyListedPopup()
 			orderPos += 1
 			continue
 		end
 
 		closeAllBlockingModals(0.45)
+		-- Ensure booth UI stays visible for the next unit if a transient popup hid it
+		if not findMarketplaceGui() then
+			reopenMarketplaceBoothIfNeeded()
+		end
 		if unit and unit.uid then
 			S.priceOverrideByUid[unit.uid] = nil
 		end
