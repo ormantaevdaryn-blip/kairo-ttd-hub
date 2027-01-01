@@ -679,7 +679,8 @@ local S = {
 	busyListing = false,
 	unlistingAll = false,
 	unlistProgress = "",
-	serverLowestCache = {} :: { [string]: { price: number, updatedAt: number } },
+	serverLowestCache = {} :: { [string]: { price: number, updatedAt: number, competitorAtOwn: boolean? } },
+	recentOwnSubmitted = {} :: { [string]: { price: number, at: number } },
 	lastServerScanAt = 0,
 	lastStatsRefreshAt = 0,
 	lastRepriceCheckAt = 0,
@@ -2285,41 +2286,91 @@ local function getCachedServerLow(name: string?, shiny: boolean?, duped: boolean
 	return nil
 end
 
+local function getOwnListingPriceInfo(name: string?, shiny: boolean?, duped: boolean?): (number?, { [number]: number }, number)
+	local targetKey = serverPriceKey(name, shiny, duped)
+	local minOwn: number? = nil
+	local priceCounts: { [number]: number } = {}
+	local totalOwn = 0
+	for _, meta in pairs(S.listingMeta) do
+		if serverPriceKey(meta.name, meta.shiny, meta.duped) == targetKey and (meta.curPrice or 0) > 0 then
+			local p = meta.curPrice
+			totalOwn += 1
+			priceCounts[p] = (priceCounts[p] or 0) + 1
+			if not minOwn or p < minOwn then
+				minOwn = p
+			end
+		end
+	end
+	local rec = S.recentOwnSubmitted[targetKey]
+	if rec and (os.clock() - rec.at) <= 20 and rec.price > 0 then
+		if not priceCounts[rec.price] then
+			priceCounts[rec.price] = 1
+			totalOwn += 1
+		end
+		if not minOwn or rec.price < minOwn then
+			minOwn = rec.price
+		end
+	end
+	return minOwn, priceCounts, totalOwn
+end
+
 local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 	local mult = tonumber(CONFIG.PriceMultiplier) or 0.90
 	local flat = tonumber(CONFIG.UndercutFlat) or 500
 	local minP = tonumber(CONFIG.MinPrice) or 10
 	local marketTarget = math.max(minP, unit.price or minP)
+	local cachedComp = getCachedServerLow(unit.name, unit.shiny, unit.duped)
+	local ownMin, _ownCounts = getOwnListingPriceInfo(unit.name, unit.shiny, unit.duped)
+
 	local serverLow = lowestVal
-	if not serverLow or serverLow <= 0 then
-		serverLow = getCachedServerLow(unit.name, unit.shiny, unit.duped)
+	local serverIsOwnOnly = false
+	if serverLow and serverLow > 0 then
+		-- TTD's Current Lowest Price includes our own booth listings.
+		-- Never subtract 500 against our own minimum price unless Buy Units confirmed a strictly cheaper seller.
+		if ownMin and serverLow >= ownMin then
+			if cachedComp and cachedComp < ownMin then
+				serverLow = cachedComp
+			else
+				serverIsOwnOnly = true
+			end
+		end
+	else
+		serverLow = cachedComp
 	end
 	local chosen: number = marketTarget
 
 	-- Undercut server price if Beat Low mode OR if server price is lower than our intended/market price
-	if serverLow and serverLow > 0 and (CONFIG.PriceMode == "beat_lowest" or serverLow < marketTarget) then
-		local p: number
-		if CONFIG.UndercutMode == "flat_500" then
-			local dropAmt = (serverLow > (flat + minP)) and flat or (serverLow > 100 and 50 or 10)
-			p = math.max(minP, serverLow - dropAmt)
-		else
-			p = math.floor(serverLow * mult)
-			if p >= serverLow then p = serverLow - 1 end
-			if serverLow >= 1000 and p >= 100 then
-				p = math.floor(p / 10) * 10
-				if p >= serverLow then p = serverLow - 10 end
+	if serverLow and serverLow > 0 then
+		if serverIsOwnOnly and ownMin then
+			if CONFIG.PriceMode == "beat_lowest" then
+				chosen = unit.duped and math.min(ownMin, marketTarget) or ownMin
+			else
+				chosen = marketTarget
 			end
-			p = math.max(minP, p)
-		end
+		elseif CONFIG.PriceMode == "beat_lowest" or serverLow < marketTarget then
+			local p: number
+			if CONFIG.UndercutMode == "flat_500" then
+				local dropAmt = (serverLow > (flat + minP)) and flat or (serverLow > 100 and 50 or 10)
+				p = math.max(minP, serverLow - dropAmt)
+			else
+				p = math.floor(serverLow * mult)
+				if p >= serverLow then p = serverLow - 1 end
+				if serverLow >= 1000 and p >= 100 then
+					p = math.floor(p / 10) * 10
+					if p >= serverLow then p = serverLow - 10 end
+				end
+				p = math.max(minP, p)
+			end
 
-		if unit.duped then
-			-- Duped unit must never be listed above VaultedValuesX Duped market price
-			chosen = math.min(p, marketTarget)
-		elseif unit.shiny and (unit.marketBase or 0) > 0 and serverLow < math.floor((unit.marketBase :: number) * 0.25) then
-			-- Guard Shiny unit if server lowest only reflects cheap Regular copy
-			chosen = marketTarget
-		else
-			chosen = p
+			if unit.duped then
+				-- Duped unit must never be listed above VaultedValuesX Duped market price
+				chosen = math.min(p, marketTarget)
+			elseif unit.shiny and (unit.marketBase or 0) > 0 and serverLow < math.floor((unit.marketBase :: number) * 0.25) then
+				-- Guard Shiny unit if server lowest only reflects cheap Regular copy
+				chosen = marketTarget
+			else
+				chosen = p
+			end
 		end
 	end
 
@@ -2598,6 +2649,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			}
 		end
 
+		refreshCurrencyStats()
 		local targetPrice = computeQuickPriceForModal(effectiveUnit, lowestVal)
 		setBoxText(priceBox, tostring(targetPrice), true)
 		task.wait(0.06)
@@ -2742,6 +2794,10 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		end
 		S.skipCardRefs[card] = unit.name
 		S.lastCardsSnapshot[unit.name] = { count = #cards, usedIdx = cardIdx }
+		S.recentOwnSubmitted[serverPriceKey(activeName, realShiny, realDuped)] = {
+			price = targetPrice,
+			at = os.clock(),
+		}
 
 		local tagNote = (realShiny and " ★" or "") .. (realDuped and " [DUPED]" or "")
 		local lowNote = lowestVal and ("lowest=" .. formatCompact(lowestVal)) or "lowest=N/A"
@@ -2965,6 +3021,7 @@ local function unlistSingleSlotViaUI(gui: ScreenGui, meta: any): (boolean, boole
 				local rmDeadline = os.clock() + 1.10
 				while os.clock() < rmDeadline and not RUN.cancelled do
 					if not getListedUidSet(getReplicaData())[meta.uid] then
+						S.recentOwnSubmitted[serverPriceKey(meta.name, meta.shiny, meta.duped)] = nil
 						return true, false
 					end
 					local pMsg, pKind = dismissOkayPopupIfAny()
@@ -2991,6 +3048,7 @@ local function unlistSingleSlotViaUI(gui: ScreenGui, meta: any): (boolean, boole
 				local waitOff = os.clock() + 1.60
 				while os.clock() < waitOff and not RUN.cancelled do
 					if not getListedUidSet(getReplicaData())[meta.uid] then
+						S.recentOwnSubmitted[serverPriceKey(meta.name, meta.shiny, meta.duped)] = nil
 						return true, false
 					end
 					local pMsg, pKind = dismissOkayPopupIfAny()
@@ -3049,15 +3107,20 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 	if os.clock() - (S.lastServerScanAt or 0) < (tonumber(CONFIG.ServerScanIntervalSec) or 20) then
 		return 0
 	end
-	local queries: { [string]: { name: string, shiny: boolean, duped: boolean, ourPrice: number } } = {}
+	local queries: { [string]: { name: string, shiny: boolean, duped: boolean, ourMinPrice: number, ourCounts: { [number]: number } } } = {}
 	local qCount = 0
 	for _, meta in pairs(S.listingMeta) do
-		if meta.name and meta.name ~= "" then
+		if meta.name and meta.name ~= "" and (meta.curPrice or 0) > 0 then
 			local k = serverPriceKey(meta.name, meta.shiny, meta.duped)
-			if not queries[k] or meta.curPrice > queries[k].ourPrice then
-				queries[k] = { name = meta.name, shiny = meta.shiny, duped = meta.duped, ourPrice = meta.curPrice }
+			local q = queries[k]
+			if not q then
+				q = { name = meta.name, shiny = meta.shiny, duped = meta.duped, ourMinPrice = meta.curPrice, ourCounts = {} }
+				queries[k] = q
 				qCount += 1
+			elseif meta.curPrice < q.ourMinPrice then
+				q.ourMinPrice = meta.curPrice
 			end
+			q.ourCounts[meta.curPrice] = (q.ourCounts[meta.curPrice] or 0) + 1
 		end
 	end
 	if qCount == 0 then return 0 end
@@ -3081,10 +3144,16 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 	if searchBox and scroller then
 		for k, q in pairs(queries) do
 			if RUN.cancelled or not findMarketplaceGui() then break end
+			local rec = S.recentOwnSubmitted[k]
+			if rec and (os.clock() - rec.at) <= 20 and rec.price > 0 then
+				if rec.price < q.ourMinPrice then q.ourMinPrice = rec.price end
+				if not q.ourCounts[rec.price] then q.ourCounts[rec.price] = 1 end
+			end
 			setBoxText(searchBox, q.name)
 			task.wait(0.30)
 
 			local minSrv: number? = nil
+			local seenByPrice: { [number]: number } = {}
 			local wantNorm = normUnitName(q.name)
 			for _, card in ipairs(scroller:GetDescendants()) do
 				if (card:IsA("Frame") or card:IsA("GuiButton")) and isActuallyVisible(card) then
@@ -3100,7 +3169,8 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 								local txt = stripRichText(sub.Text)
 								local low = txt:lower()
 								if (myNameLow ~= "" and low:find(myNameLow, 1, true))
-									or (myDispLow ~= "" and myDispLow ~= myNameLow and low:find(myDispLow, 1, true)) then
+									or (myDispLow ~= "" and myDispLow ~= myNameLow and low:find(myDispLow, 1, true))
+									or low == "you" or low == "your" or low == "your booth" then
 									isOwnCard = true
 									break
 								end
@@ -3121,8 +3191,10 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 						end
 
 						if not isOwnCard and matchesName and cardPrice > 0 and cardShiny == q.shiny and cardDuped == q.duped then
-							-- If card doesn't display seller name, any listing strictly lower than ours is guaranteed competitor
-							if cardPrice < q.ourPrice then
+							seenByPrice[cardPrice] = (seenByPrice[cardPrice] or 0) + 1
+							-- Only treat card as a competitor if strictly below our min price, OR more copies exist at this price than we listed
+							local ownAtPrice = q.ourCounts[cardPrice] or 0
+							if cardPrice < q.ourMinPrice or (cardPrice > q.ourMinPrice and seenByPrice[cardPrice] > ownAtPrice) then
 								if not minSrv or cardPrice < minSrv then
 									minSrv = cardPrice
 								end
@@ -3132,9 +3204,14 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 				end
 			end
 
-			if minSrv and minSrv > 0 then
+			if minSrv and minSrv > 0 and minSrv < q.ourMinPrice then
 				S.serverLowestCache[k] = { price = minSrv, updatedAt = os.clock() }
 				updated += 1
+			elseif (seenByPrice[q.ourMinPrice] or 0) > (q.ourCounts[q.ourMinPrice] or 0) then
+				S.serverLowestCache[k] = { price = q.ourMinPrice, updatedAt = os.clock(), competitorAtOwn = true }
+			else
+				-- Clear stale cache if no competitor strictly undercuts our current minimum
+				S.serverLowestCache[k] = nil
 			end
 		end
 		if stripRichText(searchBox.Text) ~= "" then
@@ -3275,6 +3352,7 @@ local function unlistAllUnitsFromBooth()
 		end
 
 		refreshCurrencyStats()
+		S.recentOwnSubmitted = {}
 		local removedCount = 0
 		local passGuard = 0
 		while S.unlistingAll and not RUN.cancelled and passGuard < 25 do
