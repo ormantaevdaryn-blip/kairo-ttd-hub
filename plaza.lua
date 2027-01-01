@@ -2802,16 +2802,39 @@ end
 -- STALE LISTING UNLIST & AUTO PRICE DROP (Your Units For Sale right panel)
 -- ============================================================================
 local function findRemoveConfirmModal(): (GuiObject?, GuiObject?, GuiObject?)
-	-- Check BigNotification Yes/No confirmation first
+	-- Check BigNotification Yes/No confirmation first (MUST verify it's a remove/unlist prompt, NEVER a Buy/Spend prompt!)
 	local bn = getBigNotificationObj()
 	if bn and isActuallyVisible(bn) then
 		local buttonsFrame = bn:FindFirstChild("Buttons")
 		local yesFrame = buttonsFrame and buttonsFrame:FindFirstChild("YesButton")
 		if yesFrame and yesFrame:IsA("GuiObject") and yesFrame.Visible then
-			local yesBtn = (yesFrame:FindFirstChild("Btn") or yesFrame:FindFirstChildWhichIsA("GuiButton") or yesFrame) :: GuiObject
-			local noFrame = buttonsFrame:FindFirstChild("NoButton")
-			local noBtn = (noFrame and (noFrame:FindFirstChild("Btn") or noFrame:FindFirstChildWhichIsA("GuiButton") or noFrame)) :: GuiObject?
-			return bn, yesBtn, noBtn
+			local hasRemoveText = false
+			local hasSpendOrBuyText = false
+			for _, d in ipairs(bn:GetDescendants()) do
+				if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and (not buttonsFrame or not d:IsDescendantOf(buttonsFrame)) then
+					local low = stripRichText(d.Text):lower()
+					if #low >= 2 then
+						if low:find("buy", 1, true) or low:find("purchase", 1, true) or low:find("spend", 1, true)
+							or low:find("bid", 1, true) or low:find("unlock", 1, true) or low:find("robux", 1, true)
+							or low:find("gift", 1, true) or low:find("crate", 1, true) or low:find("auction", 1, true)
+							or low:find("trade in", 1, true) then
+							hasSpendOrBuyText = true
+						end
+						if low:find("remove", 1, true) or low:find("unlist", 1, true) or low:find("take off", 1, true)
+							or low:find("off sale", 1, true) or low:find("from sale", 1, true) or low:find("stop selling", 1, true)
+							or low:find("cancel listing", 1, true) then
+							hasRemoveText = true
+						end
+					end
+				end
+			end
+			if hasRemoveText and not hasSpendOrBuyText then
+				local yesBtn = (yesFrame:FindFirstChild("Btn") or yesFrame:FindFirstChildWhichIsA("GuiButton") or yesFrame) :: GuiObject
+				local noFrame = buttonsFrame:FindFirstChild("NoButton")
+				local noBtn = (noFrame and (noFrame:FindFirstChild("Btn") or noFrame:FindFirstChildWhichIsA("GuiButton") or noFrame)) :: GuiObject?
+				return bn, yesBtn, noBtn
+			end
+			return nil, nil, nil
 		end
 	end
 
@@ -2821,6 +2844,7 @@ local function findRemoveConfirmModal(): (GuiObject?, GuiObject?, GuiObject?)
 			local yesBtn: GuiObject? = nil
 			local cancelBtn: GuiObject? = nil
 			local hasListingPrompt = false
+			local hasSpendOrBuyText = false
 			local hasRemovePrompt = false
 			for _, d in ipairs(root:GetDescendants()) do
 				if (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Visible then
@@ -2828,8 +2852,13 @@ local function findRemoveConfirmModal(): (GuiObject?, GuiObject?, GuiObject?)
 					local low = clean:lower()
 					if low:find("are you sure you want to list", 1, true) or low:find("listing item", 1, true) then
 						hasListingPrompt = true
+					elseif low:find("buy", 1, true) or low:find("purchase", 1, true) or low:find("spend", 1, true)
+						or low:find("bid", 1, true) or low:find("unlock", 1, true) or low:find("robux", 1, true)
+						or low:find("gift", 1, true) or low:find("crate", 1, true) or low:find("auction", 1, true) then
+						hasSpendOrBuyText = true
 					elseif (low:find("remove", 1, true) or low:find("take off", 1, true) or low:find("unlist", 1, true)
-						or low:find("cancel listing", 1, true) or low:find("stop selling", 1, true) or low:find("are you sure", 1, true)) and isActuallyVisible(d) then
+						or low:find("off sale", 1, true) or low:find("from sale", 1, true)
+						or low:find("cancel listing", 1, true) or low:find("stop selling", 1, true)) and isActuallyVisible(d) then
 						hasRemovePrompt = true
 					end
 					if (low == "remove" or low == "confirm" or low == "yes" or low == "take off" or low == "unlist") and isActuallyVisible(d) then
@@ -2839,7 +2868,7 @@ local function findRemoveConfirmModal(): (GuiObject?, GuiObject?, GuiObject?)
 					end
 				end
 			end
-			if not hasListingPrompt and yesBtn and hasRemovePrompt then
+			if not hasListingPrompt and not hasSpendOrBuyText and yesBtn and hasRemovePrompt then
 				local p: Instance? = yesBtn.Parent
 				while p and p ~= gui do
 					if p:IsA("GuiObject") and p.AbsoluteSize.X > 160 and p.AbsoluteSize.Y > 95 then
@@ -2878,10 +2907,13 @@ local function findRightForSaleSlotTargets(gui: ScreenGui): ({ { obj: GuiObject,
 		end
 	end
 
-	local splitX = forSaleLbl and (forSaleLbl.AbsolutePosition.X - 24)
-		or (yourUnitsLbl and (yourUnitsLbl.AbsolutePosition.X + yourUnitsLbl.AbsoluteSize.X + 40))
-		or (gui.AbsoluteSize.X * 0.42)
-	local minY = forSaleLbl and (forSaleLbl.AbsolutePosition.Y + forSaleLbl.AbsoluteSize.Y * 0.5) or (gui.AbsoluteSize.Y * 0.16)
+	-- Strictly require "Your Units For Sale" to be visible so Buy Units cards can NEVER be clicked as booth slots!
+	if not forSaleLbl or not isActuallyVisible(forSaleLbl) then
+		return {}, nil
+	end
+
+	local splitX = forSaleLbl.AbsolutePosition.X - 24
+	local minY = forSaleLbl.AbsolutePosition.Y + forSaleLbl.AbsoluteSize.Y * 0.5
 
 	local forSaleScroller: ScrollingFrame? = nil
 	for _, d in ipairs(scanRoot:GetDescendants()) do
@@ -2969,6 +3001,11 @@ local function unlistSingleSlotViaUI(gui: ScreenGui, meta: any): (boolean, boole
 			gui = reopenMarketplaceBoothIfNeeded() or gui
 		end
 		closeAllBlockingModals(0.55)
+
+		local sGui = ensureSellUnitsTabOpen()
+		if sGui then gui = sGui end
+		local _, _, fsCheck = findMarketplaceGui()
+		if not fsCheck then return false, cdRetries > 0 end
 
 		local targets, forSaleScroller = findRightForSaleSlotTargets(gui)
 		if scrollPass == 1 and forSaleScroller then
@@ -3335,10 +3372,20 @@ local function unlistAllUnitsFromBooth()
 			end
 			table.sort(remaining, function(a, b) return (a.order or 0) < (b.order or 0) end)
 
-			local activeGui = findMarketplaceGui() or reopenMarketplaceBoothIfNeeded()
+			local activeGui = ensureSellUnitsTabOpen() or reopenMarketplaceBoothIfNeeded()
 			if not activeGui then
 				logMsg("[UNLIST] Окно стойки закрыто")
 				break
+			end
+			local _, _, fsVisible = findMarketplaceGui()
+			if not fsVisible then
+				ensureSellUnitsTabOpen()
+				task.wait(0.15)
+				activeGui, _, fsVisible = findMarketplaceGui()
+				if not activeGui or not fsVisible then
+					logMsg("[UNLIST] Не активна вкладка Sell Units, прерываю во избежание лишних кликов")
+					break
+				end
 			end
 
 			if #remaining == 0 then
