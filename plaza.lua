@@ -41,6 +41,11 @@ local CONFIG = {
 	MaxSlots = 15,               -- максимум слотов (в интерфейсе учитывается реальный счётчик X/10 или X/15)
 	DelayBetweenLists = 0.08,    -- быстрая пауза между лотами (сек)
 	LoopInterval = 4.0,          -- пауза цикла проверки новых юнитов / продаж
+	AutoUndercutStale = true,    -- авто-снижение цены, если лот долго не берут
+	StaleRepriceSec = 90,        -- через сколько секунд без покупки снижать цену
+	StaleDropPct = 0.06,         -- на сколько снижать цену за шаг (0.06 = -6%)
+	StaleMinFloorRatio = 0.60,   -- не опускать ниже 60% от стартовой цены
+	StaleMaxDrops = 6,           -- максимум авто-снижений для одного лота
 	SortMode = "rich_first",     -- "rich_first" | "cheap_first"
 	SkipEquipped = true,         -- не трогать юнитов из активного хотбара
 	Mode = "booth",              -- "booth" (UI Sell Units) | "auction" (Auction_List)
@@ -583,6 +588,24 @@ local PRICES: { [string]: { n: string, r: string, v: number, sv: number } } = {
 	["Camerawoman"] = { n = "Camerawoman", r = "Basic", v = 1, sv = 15 },
 }
 
+local PRICES_BY_LOWER_NAME: { [string]: { id: string, info: { n: string, r: string, v: number, sv: number } } } = {}
+for id, info in pairs(PRICES) do
+	PRICES_BY_LOWER_NAME[info.n:lower()] = { id = id, info = info }
+end
+
+local function roundNaturalPrice(rawPrice: number, minPrice: number?): number
+	local minP = tonumber(minPrice) or tonumber(CONFIG.MinPrice) or 10
+	local target = math.floor(tonumber(rawPrice) or minP)
+	if target >= 1000000 then
+		target = math.floor(target / 10000) * 10000
+	elseif target >= 100000 then
+		target = math.floor(target / 1000) * 1000
+	elseif target >= 1000 then
+		target = math.floor(target / 50) * 50
+	end
+	return math.max(minP, target)
+end
+
 local function formatComma(n: number): string
 	local v = math.floor(tonumber(n) or 0)
 	local s = tostring(math.abs(v))
@@ -607,6 +630,7 @@ end
 local S = {
 	ready = false,
 	running = false,
+	manualRun = false,
 	atBooth = false,
 	boothTriggeredThisVisit = false,
 	network = nil :: any,
@@ -634,6 +658,10 @@ local S = {
 	cachedMpGui = nil :: ScreenGui?,
 	cachedSlotLabel = nil :: TextLabel?,
 	cardIndexByName = {} :: { [string]: number },
+	listingMeta = {} :: { [any]: { uid: any, itemType: string, itemId: string, name: string, curPrice: number, startPrice: number, listedAt: number, drops: number, order: number } },
+	repriceHistory = {} :: { [any]: { startPrice: number, drops: number } },
+	priceOverrideByUid = {} :: { [any]: { price: number, expiresAt: number } },
+	repricingBusy = false,
 	lastFullGuiScanAt = 0,
 	logs = {} :: { string },
 }
@@ -657,6 +685,9 @@ local function saveLearnedSpec()
 			sellTrash = CONFIG.SellTrashForCoins,
 			autoAtBooth = CONFIG.AutoTriggerAtBooth,
 			autoHop = CONFIG.AutoHopEnabled,
+			autoUndercutStale = CONFIG.AutoUndercutStale,
+			staleRepriceSec = CONFIG.StaleRepriceSec,
+			staleDropPct = CONFIG.StaleDropPct,
 		})
 		writefile(CONFIG.SaveFile, data)
 	end)
@@ -676,6 +707,9 @@ local function loadSavedConfig()
 			if type(dec.sellTrash) == "boolean" then CONFIG.SellTrashForCoins = dec.sellTrash end
 			if type(dec.autoAtBooth) == "boolean" then CONFIG.AutoTriggerAtBooth = dec.autoAtBooth end
 			if type(dec.autoHop) == "boolean" then CONFIG.AutoHopEnabled = dec.autoHop end
+			if type(dec.autoUndercutStale) == "boolean" then CONFIG.AutoUndercutStale = dec.autoUndercutStale end
+			if tonumber(dec.staleRepriceSec) then CONFIG.StaleRepriceSec = math.clamp(tonumber(dec.staleRepriceSec) :: number, 30, 600) end
+			if tonumber(dec.staleDropPct) then CONFIG.StaleDropPct = math.clamp(tonumber(dec.staleDropPct) :: number, 0.02, 0.25) end
 		end
 	end)
 end
@@ -795,15 +829,59 @@ local function refreshCurrencyStats()
 	S.coinsEarned = math.max(0, coins - (S.startCoins or coins))
 
 	local count, valSum = 0, 0
+	local now = os.clock()
+	local activeUids: { [any]: boolean } = {}
 	local selling = type(data.MarketplaceUnitsSelling) == "table" and data.MarketplaceUnitsSelling or {}
-	for _, grp in pairs(selling) do
+	for grpKey, grp in pairs(selling) do
 		if type(grp) == "table" then
-			for _, slot in pairs(grp) do
+			for slotKey, slot in pairs(grp) do
 				if type(slot) == "table" and (slot.UID ~= nil or slot[2] ~= nil) then
+					local itemType = tostring(slot[1] or slot.ItemType or "Troops")
+					local uid = slot[2] or slot.UID
+					local price = tonumber(slot[3] or slot.Price) or 0
+					local order = (tonumber(grpKey) or 0) * 100 + (tonumber(slotKey) or 0)
 					count += 1
-					valSum += tonumber(slot[3] or slot.Price) or 0
+					valSum += price
+					if uid ~= nil then
+						activeUids[uid] = true
+						local existing = S.listingMeta[uid]
+						if not existing then
+							local hist = S.repriceHistory[uid]
+							local itemId, dispName = "", tostring(uid)
+							if S.inventory and type(S.inventory.GetCopyData) == "function" then
+								local okC, _, _, itemInfo = pcall(S.inventory.GetCopyData, uid, itemType)
+								if okC and type(itemInfo) == "table" and itemInfo.ItemId then
+									itemId = tostring(itemInfo.ItemId)
+									local pi = PRICES[itemId]
+									dispName = (pi and pi.n) or itemId
+								end
+							end
+							S.listingMeta[uid] = {
+								uid = uid,
+								itemType = itemType,
+								itemId = itemId,
+								name = dispName,
+								curPrice = price,
+								startPrice = hist and hist.startPrice or price,
+								listedAt = now,
+								drops = hist and hist.drops or 0,
+								order = order,
+							}
+						else
+							existing.order = order
+							if math.abs(existing.curPrice - price) >= 1 then
+								existing.curPrice = price
+								existing.listedAt = now
+							end
+						end
+					end
 				end
 			end
+		end
+	end
+	for uid, _ in pairs(S.listingMeta) do
+		if not activeUids[uid] then
+			S.listingMeta[uid] = nil
 		end
 	end
 	S.listedCount = count
@@ -846,17 +924,7 @@ local function computeListingPrice(itemId: string, rarity: string, shiny: boolea
 	else
 		source = source
 	end
-	local target = math.floor(base * (tonumber(CONFIG.PriceMultiplier) or 0.95))
-	target = math.max(tonumber(CONFIG.MinPrice) or 100, target)
-	-- Round cleanly so prices look natural (e.g. 14250 -> 14200, >=100k -> nearest 1k)
-	if target >= 1000000 then
-		target = math.floor(target / 10000) * 10000
-	elseif target >= 100000 then
-		target = math.floor(target / 1000) * 1000
-	elseif target >= 1000 then
-		target = math.floor(target / 50) * 50
-	end
-	target = math.max(tonumber(CONFIG.MinPrice) or 100, target)
+	local target = roundNaturalPrice(base * (tonumber(CONFIG.PriceMultiplier) or 0.95), tonumber(CONFIG.MinPrice) or 100)
 	return target, base, source
 end
 
@@ -1082,14 +1150,14 @@ local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAnce
 		cy = targetObj.AbsolutePosition.Y + targetObj.AbsoluteSize.Y * 0.5 + insetY
 	end
 
-	-- 1. Fast path: getconnections on GuiButtons (instant, zero wait if verifyFn succeeds quickly)
+	-- 1. Fast path: getconnections on GuiButtons (0.24s verify prevents accidental double-fire into next UI stage)
 	if type(getconnections) == "function" then
 		for _, btn in ipairs(btns) do
 			fireConnectionsOnSignal(btn.Activated)
 			fireConnectionsOnSignal(btn.MouseButton1Click)
 			if verifyFn then
 				local t0 = os.clock()
-				while os.clock() - t0 < 0.12 do
+				while os.clock() - t0 < 0.24 do
 					if verifyFn() then return true end
 					task.wait(0.03)
 				end
@@ -1104,7 +1172,7 @@ local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAnce
 		pcall(function() targetBtn.Selectable = true end)
 		pcall(function()
 			GuiService.SelectedObject = targetBtn
-			task.wait(0.03)
+			task.wait(0.04)
 			VirtualInputManager:SendKeyEvent(true, 13, false, game)
 			task.wait(0.03)
 			VirtualInputManager:SendKeyEvent(false, 13, false, game)
@@ -1116,7 +1184,7 @@ local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAnce
 		pcall(function() targetBtn.Selectable = prevSel end)
 		if verifyFn then
 			local t0 = os.clock()
-			while os.clock() - t0 < 0.14 do
+			while os.clock() - t0 < 0.25 do
 				if verifyFn() then return true end
 				task.wait(0.03)
 			end
@@ -1134,7 +1202,7 @@ local function clickGuiObj(obj: Instance?, verifyFn: (() -> boolean)?, allowAnce
 			okSig = true
 			if verifyFn then
 				local t0 = os.clock()
-				while os.clock() - t0 < 0.12 do
+				while os.clock() - t0 < 0.20 do
 					if verifyFn() then return true end
 					task.wait(0.03)
 				end
@@ -1181,11 +1249,11 @@ local function setBoxText(box: TextBox, val: string, useKeystrokes: boolean?)
 	end)
 	pcall(function() GuiService.SelectedObject = box end)
 	pcall(function() box:CaptureFocus() end)
-	task.wait(0.03)
+	task.wait(0.04)
 
 	if useKeystrokes and VirtualInputManager then
 		box.Text = ""
-		task.wait(0.01)
+		task.wait(0.015)
 		for _ = 1, 2 do
 			pcall(function()
 				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Backspace, false, game)
@@ -1198,22 +1266,22 @@ local function setBoxText(box: TextBox, val: string, useKeystrokes: boolean?)
 			if kc then
 				pcall(function()
 					VirtualInputManager:SendKeyEvent(true, kc, false, game)
-					task.wait(0.006)
+					task.wait(0.01)
 					VirtualInputManager:SendKeyEvent(false, kc, false, game)
 				end)
 			end
 		end
-		task.wait(0.02)
+		task.wait(0.025)
 	end
 
 	local curDigits = stripRichText(box.Text):gsub("%D+", "")
 	if (useKeystrokes and curDigits ~= val) or (not useKeystrokes and stripRichText(box.Text) ~= val) then
 		box.Text = val
-		task.wait(0.02)
+		task.wait(0.03)
 	end
 
 	pcall(function() box:ReleaseFocus(true) end)
-	task.wait(0.04)
+	task.wait(0.05)
 	pcall(function()
 		if GuiService.SelectedObject == box then GuiService.SelectedObject = nil end
 		box.Selectable = prevSel
@@ -1302,20 +1370,32 @@ local function scanGuiForSellUnitModal(gui: ScreenGui): (GuiObject?, TextBox?, G
 						end
 					end
 					local uName: string? = nil
-					local modalLeft = (modal :: GuiObject).AbsolutePosition.X + (modal :: GuiObject).AbsoluteSize.X * 0.42
+					local bestFallbackName: string? = nil
+					local modalLeft = (modal :: GuiObject).AbsolutePosition.X + (modal :: GuiObject).AbsoluteSize.X * 0.52
 					for _, lbl in ipairs(modal:GetDescendants()) do
-						if lbl:IsA("TextLabel") and isActuallyVisible(lbl) and lbl.AbsolutePosition.X < modalLeft then
+						if lbl:IsA("TextLabel") and isActuallyVisible(lbl) then
 							local txt = stripRichText(lbl.Text)
 							local low = txt:lower()
-							if #txt >= 3 and low ~= "sell unit" and low ~= "exclusive" and low ~= "celestial"
-								and low ~= "ultimate" and low ~= "godly" and low ~= "mythic"
-								and low ~= "legendary" and low ~= "epic" and low ~= "rare" and low ~= "uncommon" and low ~= "basic"
-								and not low:find("sell for", 1, true) then
-								uName = txt
+							local baseLow = low:gsub("^shiny%s+", "")
+							if PRICES_BY_LOWER_NAME[low] or PRICES_BY_LOWER_NAME[baseLow] then
+								uName = PRICES_BY_LOWER_NAME[low] and PRICES_BY_LOWER_NAME[low].info.n or PRICES_BY_LOWER_NAME[baseLow].info.n
 								break
+							end
+							if not bestFallbackName and lbl.AbsolutePosition.X < modalLeft and #txt >= 4 then
+								local isNoise = low == "sell unit" or low == "exclusive" or low == "celestial"
+									or low == "ultimate" or low == "godly" or low == "mythic"
+									or low == "legendary" or low == "epic" or low == "rare" or low == "uncommon" or low == "basic"
+									or low == "shiny" or low == "put on sale" or low == "cancel" or low == "n/a"
+									or low:find("sell for", 1, true) ~= nil or low:find("lowest", 1, true) ~= nil
+									or low:find("gem", 1, true) ~= nil or low:match("^[%+%-]?[%d%.,kmbx%s]+$") ~= nil
+									or low:match("^lv%.?%s*%d+") ~= nil
+								if not isNoise then
+									bestFallbackName = txt
+								end
 							end
 						end
 					end
+					if not uName then uName = bestFallbackName end
 					return modal :: GuiObject, box, putBtn, cancelBtn, lowestVal, uName
 				end
 			end
@@ -1685,8 +1765,9 @@ local function getCardClickTargets(scroller: ScrollingFrame): { GuiObject }
 end
 
 local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
-	local mult = tonumber(CONFIG.PriceMultiplier) or 0.92
+	local mult = tonumber(CONFIG.PriceMultiplier) or 0.90
 	local minP = tonumber(CONFIG.MinPrice) or 10
+	local chosen: number
 	if CONFIG.PriceMode == "beat_lowest" and lowestVal and lowestVal > 0 then
 		local p = math.floor(lowestVal * mult)
 		if p >= lowestVal then p = lowestVal - 1 end
@@ -1694,20 +1775,105 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 			p = math.floor(p / 10) * 10
 			if p >= lowestVal then p = lowestVal - 10 end
 		end
-		return math.max(minP, p)
+		chosen = math.max(minP, p)
+	else
+		chosen = math.max(minP, unit.price or minP)
 	end
-	-- Fallback if server lowest is N/A or PriceMode == "market"
-	return math.max(minP, unit.price or minP)
+
+	local ov = unit and unit.uid and S.priceOverrideByUid[unit.uid] or nil
+	if ov and ov.expiresAt > os.clock() and ov.price > 0 then
+		-- When re-listing a stale unit cheaper, strictly honor the reduced price (up to market/beat_lowest cap)
+		return math.max(minP, math.min(chosen, ov.price))
+	end
+	return chosen
+end
+
+local function closeAllBlockingModals(maxWait: number?)
+	local deadline = os.clock() + (maxWait or 0.85)
+	while os.clock() < deadline and not RUN.cancelled do
+		local okP = findOkayPopup()
+		if okP then
+			dismissOkayPopupIfAny()
+			task.wait(0.05)
+			continue
+		end
+		local cfM, _, cfCancel = findListingConfirmModal()
+		if cfM and cfCancel then
+			clickGuiObj(cfCancel, function() return findListingConfirmModal() == nil end, true, true)
+			task.wait(0.06)
+			continue
+		end
+		local suM, _, _, suCancel = findSellUnitModal()
+		if suM and suCancel then
+			clickGuiObj(suCancel, function() return findSellUnitModal() == nil end, true, true)
+			task.wait(0.06)
+			continue
+		end
+		break
+	end
+end
+
+local function cardsSignature(cards: { GuiObject }): string
+	if #cards == 0 then return "0" end
+	local parts = { tostring(#cards) }
+	for i = 1, math.min(4, #cards) do
+		local c = cards[i]
+		table.insert(parts, string.format("%s:%.0f,%.0f", c.Name, c.AbsolutePosition.X, c.AbsolutePosition.Y))
+	end
+	return table.concat(parts, "|")
+end
+
+local function waitForSearchSettle(scroller: ScrollingFrame, prevSig: string): { GuiObject }
+	local t0 = os.clock()
+	local lastSig = prevSig
+	local stableTicks = 0
+	local cards = getCardClickTargets(scroller)
+	while os.clock() - t0 < 0.55 and not RUN.cancelled do
+		task.wait(0.045)
+		cards = getCardClickTargets(scroller)
+		local sig = cardsSignature(cards)
+		local elapsed = os.clock() - t0
+		if sig ~= lastSig then
+			lastSig = sig
+			stableTicks = 0
+		else
+			stableTicks += 1
+			if (sig ~= prevSig and stableTicks >= 2) or (elapsed >= 0.24 and stableTicks >= 3) then
+				break
+			end
+		end
+	end
+	return cards
+end
+
+local function isCardLockedOrKnownMismatch(card: GuiObject, unit: any): boolean
+	-- If the card explicitly names another PRICES unit in its own name or visible labels, skip without clicking
+	if unit.itemId and card.Name ~= "" and PRICES[card.Name] and card.Name ~= unit.itemId then
+		return true
+	end
+	for _, d in ipairs(card:GetDescendants()) do
+		if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+			local txt = stripRichText(d.Text)
+			local low = txt:lower()
+			if low:find("listed", 1, true) or low:find("on sale", 1, true)
+				or low:find("selling", 1, true) or low:find("locked", 1, true)
+				or low:find("equipped", 1, true) then
+				return true
+			end
+			if #txt >= 4 then
+				local baseLow = low:gsub("^shiny%s+", "")
+				local match = PRICES_BY_LOWER_NAME[low] or PRICES_BY_LOWER_NAME[baseLow]
+				if match and unit.name and match.info.n:lower() ~= unit.name:lower() then
+					return true
+				end
+			end
+		end
+	end
+	return false
 end
 
 local function listSingleUnitViaUI(unit: any): (boolean, string)
-	-- Clear any "Hey! You already listed this! Okay!" or stale confirmation popup first
-	dismissOkayPopupIfAny()
-	local oldConf, _, oldConfCancel = findListingConfirmModal()
-	if oldConf and oldConfCancel then
-		clickGuiObj(oldConfCancel, function() return findListingConfirmModal() == nil end, true, true)
-		task.wait(0.08)
-	end
+	closeAllBlockingModals(0.90)
 
 	local gui, usedBefore = ensureSellUnitsTabOpen()
 	if not gui then
@@ -1719,22 +1885,17 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 	end
 	usedBefore = u0 or S.listedCount
 
-	local oldModal, _, _, oldCancel = findSellUnitModal()
-	if oldModal and oldCancel then
-		clickGuiObj(oldCancel, function() return findSellUnitModal() == nil end, true, true)
-		task.wait(0.06)
-	end
-
 	local scroller, searchBox = findLeftUnitsScrollerAndSearch(gui)
 	if not scroller then
 		return false, "Your Units list not found in Sell Units UI"
 	end
 
-	-- Only re-type Search if current Search text differs (avoids extra wait on duplicate units!)
+	-- Re-type Search only when unit name changes, then wait for filtered cards to settle
 	if searchBox and unit.name and unit.name ~= "" then
-		if stripRichText(searchBox.Text) ~= unit.name then
+		if stripRichText(searchBox.Text):lower() ~= unit.name:lower() then
+			local prevSig = cardsSignature(getCardClickTargets(scroller))
 			setBoxText(searchBox, unit.name)
-			task.wait(0.14)
+			waitForSearchSettle(scroller, prevSig)
 		end
 	end
 
@@ -1748,10 +1909,18 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		return false, "All visible copies checked (" .. tostring(unit.name) .. ")"
 	end
 
-	-- Try next un-listed card copy in search results (handles duplicate copies cleanly without hitting "Already listed"!)
-	for cardIdx = startIdx, math.min(#cards, startIdx + 4) do
+	local maxIdx = math.min(#cards, 30)
+	for cardIdx = startIdx, maxIdx do
+		if RUN.cancelled then break end
 		local card = cards[cardIdx]
 		S.cardIndexByName[unit.name] = cardIdx
+
+		-- Skip cards visibly marked listed/locked or matching a different unit name without opening a modal
+		if isCardLockedOrKnownMismatch(card, unit) then
+			continue
+		end
+
+		closeAllBlockingModals(0.40)
 
 		local openedModal, priceBox, putBtn, cancelBtn, lowestVal, modalName = nil, nil, nil, nil, nil, nil
 		local okOpen = clickGuiObj(card, function()
@@ -1760,7 +1929,6 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 
 		local okMsg = dismissOkayPopupIfAny()
 		if okMsg then
-			-- Card already listed -> try next copy card immediately
 			continue
 		end
 
@@ -1768,34 +1936,40 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			openedModal, priceBox, putBtn, cancelBtn, lowestVal, modalName = findSellUnitModal()
 		end
 		if not openedModal or not priceBox or not putBtn then
-			local c1 = card
-			local diag = string.format("cards=%d #%d %s %.0fx%.0f", #cards, cardIdx, c1.ClassName, c1.AbsoluteSize.X, c1.AbsoluteSize.Y)
+			local diag = string.format("cards=%d #%d %s %.0fx%.0f", #cards, cardIdx, card.ClassName, card.AbsoluteSize.X, card.AbsoluteSize.Y)
 			return false, "Could not open modal for " .. tostring(unit.name) .. " [" .. diag .. "]"
 		end
 
-		-- Resolve actual opened unit in Sell Unit modal
+		-- Strict identity guard: if substring search opened a different unit, close and inspect next card without jumping units
+		if modalName and unit.name and modalName:lower() ~= unit.name:lower() then
+			if cancelBtn then
+				clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end, true, true)
+			end
+			closeAllBlockingModals(0.45)
+			continue
+		end
+
 		local effectiveUnit = unit
 		local activeName = modalName or unit.name
 		if modalName then
-			for id, info in pairs(PRICES) do
-				if info.n:lower() == modalName:lower() then
-					local modalPrice, modalBase = computeListingPrice(id, info.r, unit.shiny)
-					if modalBase > 0 and modalBase < (tonumber(CONFIG.TrashGemThreshold) or 1000) then
-						if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end, true, true) end
-						return false, "Skipped cheap unit (" .. modalName .. ")"
-					end
-					effectiveUnit = {
-						uid = unit.uid,
-						category = unit.category,
-						itemId = id,
-						name = info.n,
-						rarity = info.r,
-						shiny = unit.shiny,
-						price = modalPrice,
-						marketBase = modalBase,
-					}
-					break
+			local matched = PRICES_BY_LOWER_NAME[modalName:lower()]
+			if matched then
+				local modalPrice, modalBase = computeListingPrice(matched.id, matched.info.r, unit.shiny)
+				if modalBase > 0 and modalBase < (tonumber(CONFIG.TrashGemThreshold) or 1000) then
+					if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end, true, true) end
+					closeAllBlockingModals(0.40)
+					return false, "Skipped cheap unit (" .. modalName .. ")"
 				end
+				effectiveUnit = {
+					uid = unit.uid,
+					category = unit.category,
+					itemId = matched.id,
+					name = matched.info.n,
+					rarity = matched.info.r,
+					shiny = unit.shiny,
+					price = modalPrice,
+					marketBase = modalBase,
+				}
 			end
 		end
 
@@ -1803,8 +1977,11 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		setBoxText(priceBox, tostring(targetPrice), true)
 		task.wait(0.05)
 		local typedNum = tonumber((stripRichText(priceBox.Text):gsub("%D+", "")))
-		if not typedNum or typedNum <= 0 then
+		if typedNum ~= targetPrice then
 			priceBox.Text = tostring(targetPrice)
+			pcall(function() priceBox:CaptureFocus() end)
+			task.wait(0.02)
+			pcall(function() priceBox:ReleaseFocus(true) end)
 			if type(firesignal) == "function" then pcall(firesignal, priceBox.FocusLost, true) end
 			task.wait(0.05)
 			typedNum = tonumber((stripRichText(priceBox.Text):gsub("%D+", "")))
@@ -1819,27 +1996,38 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		end, true, true)
 		local putOkMsg = dismissOkayPopupIfAny()
 		if putOkMsg then
-			-- Server said "You already listed this!" -> close Okay! and advance to next copy!
 			continue
 		end
-		if not okPut then
-			if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end, true, true) end
-			return false, "Put on Sale did not trigger"
-		end
 
-		-- Fast check for "Listing Item" Confirm modal
-		local confDeadline = os.clock() + 0.90
+		-- Wait up to 1.4s for Listing Item confirmation (retry Put on Sale once if Sell Unit remained open)
+		local confDeadline = os.clock() + 1.40
 		local confModal, confBtn, confCancel, confGems = nil, nil, nil, nil
+		local retriedPut = false
 		while os.clock() < confDeadline and not RUN.cancelled do
 			if findOkayPopup() then break end
 			confModal, confBtn, confCancel, confGems = findListingConfirmModal()
 			if confModal then break end
+			if not retriedPut and not okPut and os.clock() > (confDeadline - 0.90) then
+				retriedPut = true
+				local _, _, curPut = findSellUnitModal()
+				if curPut then
+					clickGuiObj(curPut, function()
+						return findSellUnitModal() == nil or findListingConfirmModal() ~= nil or findOkayPopup() ~= nil
+					end, true, true)
+				end
+			end
 			task.wait(0.04)
 		end
 
 		local confOkMsg = dismissOkayPopupIfAny()
 		if confOkMsg then
 			continue
+		end
+
+		if not confModal and findSellUnitModal() ~= nil then
+			if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end, true, true) end
+			closeAllBlockingModals(0.45)
+			return false, "Put on Sale did not open Confirm for " .. activeName
 		end
 
 		if confModal and confBtn then
@@ -1855,25 +2043,37 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 
 		local afterConfirmMsg = dismissOkayPopupIfAny()
 		if afterConfirmMsg then
-			-- This copy was already listed -> immediately try next card copy
 			continue
 		end
 
-		-- Fast wait for X/10 slot increment
-		local deadline = os.clock() + 0.70
+		-- Strictly wait until transaction completes (Confirm + Sell Unit closed AND slot or replica confirmed)
+		local deadline = os.clock() + 1.80
 		local confirmedSlot = false
 		while os.clock() < deadline and not RUN.cancelled do
+			if findOkayPopup() then break end
 			local curGui = findMarketplaceGui() or gui
 			local uNow, mNow = getBoothSlotsFromUI(curGui)
 			if uNow and mNow then
 				S.listedCount = uNow
 				S.listedMaxSlots = mNow
-				if uNow > usedBefore then
-					confirmedSlot = true
-					break
-				end
 			end
-			task.wait(0.04)
+			local listedNow = unit.uid and getListedUidSet(getReplicaData())[unit.uid] == true
+			local modalsGone = (findListingConfirmModal() == nil and findSellUnitModal() == nil)
+			if modalsGone and ((uNow and uNow > usedBefore) or listedNow) then
+				confirmedSlot = true
+				break
+			end
+			task.wait(0.05)
+		end
+
+		local postMsg = dismissOkayPopupIfAny()
+		if postMsg then
+			continue
+		end
+
+		closeAllBlockingModals(0.45)
+		if unit and unit.uid then
+			S.priceOverrideByUid[unit.uid] = nil
 		end
 
 		local lowNote = lowestVal and ("lowest=" .. formatCompact(lowestVal)) or "lowest=N/A"
@@ -1882,7 +2082,245 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		end
 		return true, string.format("%s -> Submitted %s Gems (%s)", activeName, formatCompact(targetPrice), lowNote)
 	end
-	return false, "Skipped (" .. tostring(unit.name) .. ": already listed)"
+	return false, "Skipped (" .. tostring(unit.name) .. ": no matching un-listed copy)"
+end
+
+-- ============================================================================
+-- STALE LISTING UNLIST & AUTO PRICE DROP (Your Units For Sale right panel)
+-- ============================================================================
+local function findRemoveConfirmModal(): (GuiObject?, GuiObject?, GuiObject?)
+	local function scan(gui: ScreenGui): (GuiObject?, GuiObject?, GuiObject?)
+		if not gui or not gui.Parent or not gui.Enabled then return nil, nil, nil end
+		local yesBtn: GuiObject? = nil
+		local cancelBtn: GuiObject? = nil
+		local hasListingPrompt = false
+		local hasRemovePrompt = false
+		for _, d in ipairs(gui:GetDescendants()) do
+			if (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Visible then
+				local clean = stripRichText(d.Text)
+				local low = clean:lower()
+				if low:find("are you sure you want to list", 1, true) or low:find("listing item", 1, true) then
+					hasListingPrompt = true
+				elseif (low:find("remove", 1, true) or low:find("take off", 1, true) or low:find("unlist", 1, true)
+					or low:find("cancel listing", 1, true) or low:find("stop selling", 1, true)) and isActuallyVisible(d) then
+					hasRemovePrompt = true
+				end
+				if (low == "remove" or low == "confirm" or low == "yes" or low == "take off" or low == "unlist") and isActuallyVisible(d) then
+					if not yesBtn then yesBtn = d :: GuiObject end
+				elseif (low == "cancel" or low == "no") and isActuallyVisible(d) then
+					cancelBtn = d :: GuiObject
+				end
+			end
+		end
+		if hasListingPrompt or not yesBtn or not hasRemovePrompt then
+			return nil, nil, nil
+		end
+		local p: Instance? = yesBtn.Parent
+		while p and p ~= gui do
+			if p:IsA("GuiObject") and p.AbsoluteSize.X > 180 and p.AbsoluteSize.Y > 110 then
+				return p :: GuiObject, yesBtn, cancelBtn
+			end
+			p = p.Parent
+		end
+		return nil, nil, nil
+	end
+
+	local cached = S.cachedMpGui
+	if cached and cached.Parent == PlayerGui and cached.Enabled then
+		local m, y, c = scan(cached)
+		if m then return m, y, c end
+	end
+	for _, gui in ipairs(PlayerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Name ~= GUI_NAME and gui.Enabled and gui ~= cached then
+			local m, y, c = scan(gui)
+			if m then return m, y, c end
+		end
+	end
+	return nil, nil, nil
+end
+
+local function findRightForSaleSlotTargets(gui: ScreenGui): { { obj: GuiObject, price: number? } }
+	local forSaleLbl: GuiObject? = nil
+	local yourUnitsLbl: GuiObject? = nil
+	for _, d in ipairs(gui:GetDescendants()) do
+		if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+			local raw = d.Text
+			if type(raw) == "string" and #raw >= 8 and #raw <= 32 and isActuallyVisible(d) then
+				local t = stripRichText(raw):lower()
+				if t == "your units" then
+					yourUnitsLbl = d :: GuiObject
+				elseif t:find("your units for sale", 1, true) then
+					forSaleLbl = d :: GuiObject
+				end
+			end
+		end
+	end
+
+	local splitX = forSaleLbl and forSaleLbl.AbsolutePosition.X
+		or (yourUnitsLbl and (yourUnitsLbl.AbsolutePosition.X + yourUnitsLbl.AbsoluteSize.X + 80))
+		or (gui.AbsoluteSize.X * 0.45)
+	local minY = forSaleLbl and (forSaleLbl.AbsolutePosition.Y + forSaleLbl.AbsoluteSize.Y * 0.6) or (gui.AbsoluteSize.Y * 0.18)
+
+	local candidates: { { obj: GuiObject, price: number?, y: number, x: number } } = {}
+	local seen: { [Instance]: boolean } = {}
+	for _, d in ipairs(gui:GetDescendants()) do
+		if (d:IsA("GuiButton") or d:IsA("Frame")) and isActuallyVisible(d) then
+			local sx, sy = d.AbsoluteSize.X, d.AbsoluteSize.Y
+			local px, py = d.AbsolutePosition.X, d.AbsolutePosition.Y
+			if px >= splitX - 10 and py >= minY and sx >= 42 and sx <= 165 and sy >= 52 and sy <= 200
+				and not hasUnsafeRobuxOrLockText(d) then
+				local foundPrice: number? = nil
+				local isRowHeader = false
+				for _, sub in ipairs(d:GetDescendants()) do
+					if (sub:IsA("TextLabel") or sub:IsA("TextButton")) and sub.Visible then
+						local t = stripRichText(sub.Text)
+						local low = t:lower()
+						if low == "free" or low == "vip" or low == "premium" or low == "extra row" or low:find("row ", 1, true) then
+							isRowHeader = true
+							break
+						end
+						if low ~= "n/a" and not low:find("/", 1, true) then
+							local p = parseNumberAbbrev(t)
+							if p and p > 0 then
+								foundPrice = p
+							end
+						end
+					end
+				end
+				if not isRowHeader and foundPrice and foundPrice > 0 then
+					local pSeen = false
+					local anc = d.Parent
+					while anc and anc ~= gui do
+						if seen[anc] then pSeen = true break end
+						anc = anc.Parent
+					end
+					if not pSeen then
+						seen[d] = true
+						table.insert(candidates, { obj = d :: GuiObject, price = foundPrice, y = py, x = px })
+					end
+				end
+			end
+		end
+	end
+
+	table.sort(candidates, function(a, b)
+		if math.abs(a.y - b.y) > 16 then return a.y < b.y end
+		return a.x < b.x
+	end)
+	local out = {}
+	for _, c in ipairs(candidates) do
+		table.insert(out, { obj = c.obj, price = c.price })
+	end
+	return out
+end
+
+local function unlistSingleSlotViaUI(gui: ScreenGui, meta: any): boolean
+	closeAllBlockingModals(0.60)
+	local targets = findRightForSaleSlotTargets(gui)
+	if #targets == 0 then return false end
+
+	-- Prefer the slot whose shown price matches meta.curPrice best
+	local bestTarget = targets[1]
+	local bestDiff = 1e15
+	for _, t in ipairs(targets) do
+		if t.price then
+			local diff = math.abs(t.price - meta.curPrice)
+			if diff < bestDiff then
+				bestDiff = diff
+				bestTarget = t
+			end
+		end
+	end
+
+	local listedBefore = getListedUidSet(getReplicaData())
+	if not listedBefore[meta.uid] then return true end
+
+	clickGuiObj(bestTarget.obj, function()
+		local stillListed = getListedUidSet(getReplicaData())[meta.uid] == true
+		return (not stillListed) or (findRemoveConfirmModal() ~= nil)
+	end, false, false)
+
+	local rmDeadline = os.clock() + 0.80
+	while os.clock() < rmDeadline and not RUN.cancelled do
+		if not getListedUidSet(getReplicaData())[meta.uid] then
+			return true
+		end
+		local rmModal, rmYes = findRemoveConfirmModal()
+		if rmModal and rmYes then
+			clickGuiObj(rmYes, function() return findRemoveConfirmModal() == nil end, true, true)
+			break
+		end
+		task.wait(0.05)
+	end
+
+	local waitOff = os.clock() + 1.80
+	while os.clock() < waitOff and not RUN.cancelled do
+		if not getListedUidSet(getReplicaData())[meta.uid] then
+			return true
+		end
+		task.wait(0.06)
+	end
+	return false
+end
+
+local function repriceStaleListings(gui: ScreenGui): number
+	if not CONFIG.AutoUndercutStale or S.repricingBusy or RUN.cancelled then return 0 end
+	S.repricingBusy = true
+	local okRun, countDropped = pcall(function()
+		refreshCurrencyStats()
+		local now = os.clock()
+		local staleSec = tonumber(CONFIG.StaleRepriceSec) or 90
+		local dropPct = tonumber(CONFIG.StaleDropPct) or 0.06
+		local minRatio = tonumber(CONFIG.StaleMinFloorRatio) or 0.60
+		local maxDrops = tonumber(CONFIG.StaleMaxDrops) or 6
+		local hardMin = math.max(tonumber(CONFIG.MinPrice) or 10, tonumber(CONFIG.TrashGemThreshold) or 1000)
+
+		local due = {}
+		for _, meta in pairs(S.listingMeta) do
+			if (now - meta.listedAt) >= staleSec and meta.drops < maxDrops and meta.curPrice > hardMin then
+				local floorPrice = math.max(hardMin, roundNaturalPrice(meta.startPrice * minRatio, hardMin))
+				if meta.curPrice > floorPrice then
+					table.insert(due, { meta = meta, floorPrice = floorPrice })
+				end
+			end
+		end
+		if #due == 0 then return 0 end
+
+		table.sort(due, function(a, b) return a.meta.listedAt < b.meta.listedAt end)
+		local dropped = 0
+		for _, item in ipairs(due) do
+			if RUN.cancelled or not findMarketplaceGui() then break end
+			local meta = item.meta
+			local nextPrice = roundNaturalPrice(meta.curPrice * (1 - dropPct), item.floorPrice)
+			if nextPrice >= meta.curPrice then
+				local step = (meta.curPrice >= 100000 and 1000) or (meta.curPrice >= 1000 and 50) or 10
+				nextPrice = math.max(item.floorPrice, meta.curPrice - step)
+			end
+			if nextPrice < meta.curPrice then
+				local okUnlist = unlistSingleSlotViaUI(gui, meta)
+				if okUnlist then
+					S.repriceHistory[meta.uid] = {
+						startPrice = meta.startPrice,
+						drops = meta.drops + 1,
+					}
+					S.priceOverrideByUid[meta.uid] = {
+						price = nextPrice,
+						expiresAt = os.clock() + 180,
+					}
+					dropped += 1
+					logMsg(string.format("[DROP #%d] %s: %s -> %s Gems (unlisted for relist)",
+						meta.drops + 1, meta.name, formatCompact(meta.curPrice), formatCompact(nextPrice)))
+					task.wait(0.15)
+				else
+					-- Backoff 30s before retrying if slot UI failed to close/unlist
+					meta.listedAt = os.clock() - math.max(0, staleSec - 30)
+				end
+			end
+		end
+		return dropped
+	end)
+	S.repricingBusy = false
+	return (okRun and tonumber(countDropped)) or 0
 end
 
 local function executeListUnit(unit: any): (boolean, string)
@@ -2036,12 +2474,51 @@ local function hopToLargerServer(forceNow: boolean)
 	end)
 end
 
--- Auto-Sell Loop: 1) Audit units -> 2) Sell <1000 Gems trash for Coins -> 3) Quick-sell >=1000 Gems via Booth Sell Units UI
+-- Group units by display name so duplicate copies stay contiguous and Search isn't thrashing
+local function groupSellListByName(sellList: { any }): { any }
+	local groups: { [string]: { maxPrice: number, items: { any } } } = {}
+	local groupArr: { { maxPrice: number, items: { any } } } = {}
+	for _, u in ipairs(sellList) do
+		local key = u.name or u.itemId or tostring(u.uid)
+		local g = groups[key]
+		if not g then
+			g = { maxPrice = u.price or 0, items = {} }
+			groups[key] = g
+			table.insert(groupArr, g)
+		end
+		if (u.price or 0) > g.maxPrice then g.maxPrice = u.price or 0 end
+		table.insert(g.items, u)
+	end
+	table.sort(groupArr, function(a, b)
+		if a.maxPrice ~= b.maxPrice then
+			if CONFIG.SortMode == "cheap_first" then return a.maxPrice < b.maxPrice end
+			return a.maxPrice > b.maxPrice
+		end
+		return (a.items[1] and a.items[1].name or "") < (b.items[1] and b.items[1].name or "")
+	end)
+	local flat = {}
+	for _, g in ipairs(groupArr) do
+		for _, item in ipairs(g.items) do
+			table.insert(flat, item)
+		end
+	end
+	return flat
+end
+
+-- Auto-Sell Loop: 1) Unlist & reprice stale lots -> 2) Audit units -> 3) Sell <1K Gems trash -> 4) Quick-sell >=1K Gems
 local function runAutoSellerLoop(singlePassOnly: boolean?)
 	logMsg(string.format("Audit starting (%s, %s %d%%)...", CONFIG.Mode, CONFIG.PriceMode, math.floor(CONFIG.PriceMultiplier * 100)))
 	while (S.running or singlePassOnly) and not RUN.cancelled do
+		if CONFIG.Mode == "booth" and CONFIG.AutoUndercutStale then
+			local guiNow = findMarketplaceGui()
+			if guiNow then
+				repriceStaleListings(guiNow)
+			end
+		end
+
 		refreshCurrencyStats()
-		local trashList, sellList = auditInventory()
+		local trashList, rawSellList = auditInventory()
+		local sellList = groupSellListByName(rawSellList)
 		local estMarketSum = 0
 		for _, u in ipairs(sellList) do estMarketSum += u.price end
 		logMsg(string.format("[AUDIT] Trash (<1K): %d -> Coins | QuickSell (>=1K): %d (~%s Gems)",
@@ -2058,12 +2535,14 @@ local function runAutoSellerLoop(singlePassOnly: boolean?)
 					logMsg("[WAIT] Open your Booth (Buy/Sell Units UI) to list units")
 				elseif uNow and mNow and uNow >= mNow then
 					logMsg(string.format("[DONE] Booth full (%d/%d)", uNow, mNow))
-					if singlePassOnly then break end
+					if singlePassOnly and not S.manualRun then break end
 				else
 					S.cardIndexByName = {}
+					local exhaustedNames: { [string]: boolean } = {}
 					local limitSlots = mNow or CONFIG.MaxSlots
 					for _, u in ipairs(sellList) do
 						if (not S.running and not singlePassOnly) or RUN.cancelled then break end
+						if exhaustedNames[u.name] then continue end
 						local curU, curM = getBoothSlotsFromUI(gui)
 						if curU and curM and curU >= curM then
 							logMsg(string.format("[DONE] Booth full (%d/%d)", curU, curM))
@@ -2075,8 +2554,12 @@ local function runAutoSellerLoop(singlePassOnly: boolean?)
 						logMsg(string.format("%s %s%s -> %s",
 							ok and "[LISTED]" or "[SKIP]",
 							u.name, u.shiny and " ★" or "", info))
-						if not ok and (info:find("Booth full", 1, true) or info:find("Open the Booth", 1, true)) then
-							break
+						if not ok then
+							if info:find("Booth full", 1, true) or info:find("Open the Booth", 1, true) then
+								break
+							elseif info:find("already listed", 1, true) or info:find("All visible copies", 1, true) or info:find("Card not visible", 1, true) then
+								exhaustedNames[u.name] = true
+							end
 						end
 						task.wait(CONFIG.DelayBetweenLists)
 					end
@@ -2103,14 +2586,14 @@ local function runAutoSellerLoop(singlePassOnly: boolean?)
 			end
 		end
 		if updateUI then pcall(updateUI) end
-		if singlePassOnly then break end
+		if singlePassOnly and not S.manualRun then break end
 		local t = 0
 		while t < CONFIG.LoopInterval and S.running and not RUN.cancelled do
 			task.wait(0.25)
 			t += 0.25
 		end
 	end
-	if singlePassOnly then S.running = false end
+	if singlePassOnly and not S.manualRun then S.running = false end
 	if updateUI then pcall(updateUI) end
 	logMsg("Auto-Seller pass finished")
 end
@@ -2249,7 +2732,7 @@ row3.Size = UDim2.new(1, -28, 0, 30)
 row3.BackgroundTransparency = 1
 
 local autoHopBtn = Instance.new("TextButton", row3)
-autoHopBtn.Size = UDim2.new(0.49, 0, 1, 0)
+autoHopBtn.Size = UDim2.new(0.32, 0, 1, 0)
 autoHopBtn.BackgroundColor3 = Color3.fromRGB(26, 33, 50)
 autoHopBtn.TextColor3 = Color3.fromRGB(167, 243, 208)
 autoHopBtn.Font = Enum.Font.GothamBold
@@ -2257,14 +2740,24 @@ autoHopBtn.TextSize = 10
 autoHopBtn.Text = "AutoHop: ON"
 Instance.new("UICorner", autoHopBtn).CornerRadius = UDim.new(0, 8)
 
+local staleDropBtn = Instance.new("TextButton", row3)
+staleDropBtn.Position = UDim2.new(0.34, 0, 0, 0)
+staleDropBtn.Size = UDim2.new(0.32, 0, 1, 0)
+staleDropBtn.BackgroundColor3 = Color3.fromRGB(26, 33, 50)
+staleDropBtn.TextColor3 = Color3.fromRGB(251, 146, 60)
+staleDropBtn.Font = Enum.Font.GothamBold
+staleDropBtn.TextSize = 10
+staleDropBtn.Text = "Drop: 90s -6%"
+Instance.new("UICorner", staleDropBtn).CornerRadius = UDim.new(0, 8)
+
 local hopNowBtn = Instance.new("TextButton", row3)
-hopNowBtn.Position = UDim2.new(0.51, 0, 0, 0)
-hopNowBtn.Size = UDim2.new(0.49, 0, 1, 0)
+hopNowBtn.Position = UDim2.new(0.68, 0, 0, 0)
+hopNowBtn.Size = UDim2.new(0.32, 0, 1, 0)
 hopNowBtn.BackgroundColor3 = Color3.fromRGB(168, 85, 247)
 hopNowBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 hopNowBtn.Font = Enum.Font.GothamBold
 hopNowBtn.TextSize = 10
-hopNowBtn.Text = "Hop Bigger Server"
+hopNowBtn.Text = "Hop Big Srv"
 Instance.new("UICorner", hopNowBtn).CornerRadius = UDim.new(0, 8)
 
 local logBox = Instance.new("TextLabel", main)
@@ -2315,6 +2808,24 @@ priceModeBtn.MouseButton1Click:Connect(function()
 	if updateUI then updateUI() end
 end)
 
+local STALE_PRESETS = {
+	{ on = true, sec = 60, pct = 0.08, label = "Drop: 60s -8%" },
+	{ on = true, sec = 90, pct = 0.06, label = "Drop: 90s -6%" },
+	{ on = true, sec = 120, pct = 0.05, label = "Drop: 120s -5%" },
+	{ on = true, sec = 180, pct = 0.10, label = "Drop: 180s -10%" },
+	{ on = false, sec = 90, pct = 0.06, label = "Drop: OFF" },
+}
+local staleIdx = 2
+staleDropBtn.MouseButton1Click:Connect(function()
+	staleIdx = (staleIdx % #STALE_PRESETS) + 1
+	local p = STALE_PRESETS[staleIdx]
+	CONFIG.AutoUndercutStale = p.on
+	CONFIG.StaleRepriceSec = p.sec
+	CONFIG.StaleDropPct = p.pct
+	saveLearnedSpec()
+	if updateUI then updateUI() end
+end)
+
 autoHopBtn.MouseButton1Click:Connect(function()
 	CONFIG.AutoHopEnabled = not CONFIG.AutoHopEnabled
 	saveLearnedSpec()
@@ -2331,6 +2842,7 @@ startBtn.MouseButton1Click:Connect(function()
 		return
 	end
 	S.running = not S.running
+	S.manualRun = S.running
 	if updateUI then updateUI() end
 	if S.running then
 		task.spawn(runAutoSellerLoop, false)
@@ -2363,7 +2875,10 @@ updateUI = function()
 	modeBtn.Text = CONFIG.Mode == "booth" and "Booth UI" or "Auction"
 	priceModeBtn.Text = CONFIG.PriceMode == "beat_lowest" and "Beat Low" or "Vaulted"
 	autoHopBtn.Text = CONFIG.AutoHopEnabled and "AutoHop: ON" or "AutoHop: OFF"
-	hopNowBtn.Text = S.hopping and "Hopping..." or "Hop Bigger Server"
+	staleDropBtn.Text = CONFIG.AutoUndercutStale
+		and string.format("Drop: %ds -%d%%", math.floor(CONFIG.StaleRepriceSec), math.floor(CONFIG.StaleDropPct * 100 + 0.5))
+		or "Drop: OFF"
+	hopNowBtn.Text = S.hopping and "Hopping..." or "Hop Big Srv"
 	startBtn.Text = S.running and "■ Stop" or "▶ Run Now"
 	startBtn.BackgroundColor3 = S.running and Color3.fromRGB(239, 68, 68) or Color3.fromRGB(34, 197, 94)
 	local preview = {}
@@ -2392,7 +2907,7 @@ task.spawn(function()
 				end
 			end)
 		end)
-		-- Lightweight watcher (1.25s, zero Workspace scans): triggers only when Booth Sell UI is open
+		-- Lightweight watcher (1.25s, zero Workspace scans): triggers when Booth UI opens & reprices stale lots
 		task.spawn(function()
 			while not RUN.cancelled do
 				local near, why = detectPlayerAtBooth()
@@ -2403,6 +2918,12 @@ task.spawn(function()
 					logMsg("Booth UI opened -> starting audit & quick-sell!")
 					S.running = true
 					task.spawn(runAutoSellerLoop, true)
+				elseif near and CONFIG.AutoUndercutStale and not S.running and not S.repricingBusy then
+					local mpNow = findMarketplaceGui()
+					if mpNow and repriceStaleListings(mpNow) > 0 then
+						S.running = true
+						task.spawn(runAutoSellerLoop, true)
+					end
 				elseif not near then
 					S.boothTriggeredThisVisit = false
 				end
