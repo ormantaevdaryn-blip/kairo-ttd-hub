@@ -1721,11 +1721,18 @@ local function setBoxText(box: TextBox, val: string, useKeystrokes: boolean?)
 		task.wait(0.04)
 	end
 
-	pcall(function() box:ReleaseFocus(true) end)
-	if useKeystrokes and type(firesignal) == "function" then
+	-- Fire FocusLost at most ONCE while box.Text still holds `val` (TTD clears Text -> PlaceholderText on FocusLost; firing twice with "" resets price to 0!)
+	local okFoc2, isFoc2 = pcall(function() return box:IsFocused() end)
+	if okFoc2 and isFoc2 then
+		pcall(function() box:ReleaseFocus(true) end)
+		task.wait(0.04)
+	elseif useKeystrokes and type(firesignal) == "function" and stripRichText(box.Text) ~= "" then
 		pcall(firesignal, box.FocusLost, true)
+		task.wait(0.04)
+	else
+		pcall(function() box:ReleaseFocus(true) end)
+		task.wait(0.04)
 	end
-	task.wait(0.06)
 	pcall(function()
 		if GuiService.SelectedObject == box then GuiService.SelectedObject = nil end
 		box.Selectable = prevSel
@@ -2801,17 +2808,25 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		refreshCurrencyStats()
 		local targetPrice = computeQuickPriceForModal(effectiveUnit, lowestVal)
 		setBoxText(priceBox, tostring(targetPrice), true)
-		task.wait(0.06)
-		local typedNum = tonumber((stripRichText(priceBox.Text):gsub("%D+", "")))
-		if typedNum ~= targetPrice then
+		task.wait(0.05)
+		local textNum = parseNumberAbbrev(priceBox.Text)
+		local phNum = parseNumberAbbrev(priceBox.PlaceholderText)
+		if textNum ~= targetPrice and phNum ~= targetPrice then
 			priceBox.Text = tostring(targetPrice)
 			pcall(function() priceBox:CaptureFocus() end)
-			task.wait(0.03)
-			pcall(function() priceBox:ReleaseFocus(true) end)
-			if type(firesignal) == "function" then pcall(firesignal, priceBox.FocusLost, true) end
+			task.wait(0.04)
+			local okF, isF = pcall(function() return priceBox:IsFocused() end)
+			if okF and isF then
+				pcall(function() priceBox:ReleaseFocus(true) end)
+			elseif type(firesignal) == "function" and stripRichText(priceBox.Text) ~= "" then
+				pcall(firesignal, priceBox.FocusLost, true)
+			else
+				pcall(function() priceBox:ReleaseFocus(true) end)
+			end
 			task.wait(0.05)
-			typedNum = tonumber((stripRichText(priceBox.Text):gsub("%D+", "")))
-			if not typedNum or typedNum <= 0 then
+			textNum = parseNumberAbbrev(priceBox.Text)
+			phNum = parseNumberAbbrev(priceBox.PlaceholderText)
+			if (not textNum or textNum <= 0) and (not phNum or phNum <= 0) then
 				if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal() == nil end, true, true) end
 				return false, "Price stayed 0 in Sell For box"
 			end
