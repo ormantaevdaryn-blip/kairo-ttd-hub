@@ -681,6 +681,7 @@ local S = {
 	vvxSource = "local",
 	vvxLoading = false,
 	lastVvxSyncAt = 0,
+	lastBaitFetchAttemptAt = 0,
 	busyListing = false,
 	unlistingAll = false,
 	relistingAll = false,
@@ -704,6 +705,7 @@ local S = {
 	serverWhales = 0,
 	serverTotalGems = 0,
 	serverScannedCount = 0,
+	serverRichList = {} :: { { name: string, disp: string, gems: number } },
 	lastRichScanAt = 0,
 	lastStatus = "Ready",
 }
@@ -1234,8 +1236,10 @@ local function verifySuspiciousServerPrice(
 		return false, refTarget, 0
 	end
 
-	-- Suspiciously cheap! Verify against live ttd.vaultedvaluesx.com if cache isn't fresh
-	if S.vvxSource ~= "live" or (os.clock() - (S.lastVvxSyncAt or 0)) >= 90 then
+	-- Suspiciously cheap! Verify against live ttd.vaultedvaluesx.com if cache isn't fresh (rate-limited to once/45s)
+	local nowC = os.clock()
+	if (S.vvxSource ~= "live" or (nowC - (S.lastVvxSyncAt or 0)) >= 90) and (nowC - (S.lastBaitFetchAttemptAt or 0)) >= 45 then
+		S.lastBaitFetchAttemptAt = nowC
 		fetchVaultedLivePrices(false)
 	end
 	local freshTarget, freshBase = computeListingPrice(tostring(itemId or ""), tostring(rarity or ""), shiny == true, duped == true, unitName)
@@ -2686,7 +2690,7 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 		local openedModal, priceBox, putBtn, cancelBtn, lowestVal, modalName, modalShiny, modalDuped = nil, nil, nil, nil, nil, nil, nil, nil
 		local okOpen = clickGuiObj(card, function()
 			return findSellUnitModal() ~= nil or findOkayPopup() ~= nil
-		end, false, false)
+		end, false, true)
 
 		local okMsg, okKind = dismissOkayPopupIfAny()
 		if okMsg then
@@ -3841,6 +3845,19 @@ local function scanCurrentServerRichness(): (number, number, number, number)
 	S.serverWhales = whales
 	S.serverTotalGems = totalGems
 	S.serverScannedCount = scanned
+	local richList: { { name: string, disp: string, gems: number } } = {}
+	for plr, g in pairs(byPlayer) do
+		table.insert(richList, {
+			name = plr.Name,
+			disp = (plr.DisplayName ~= "" and plr.DisplayName) or plr.Name,
+			gems = g,
+		})
+	end
+	table.sort(richList, function(a, b)
+		if a.gems ~= b.gems then return a.gems > b.gems end
+		return a.name < b.name
+	end)
+	S.serverRichList = richList
 	if scanned >= 10 then
 		local isPoor = rich < (tonumber(CONFIG.MinRichBuyers) or 5)
 		markPoorServer(game.JobId, isPoor)
@@ -4220,6 +4237,12 @@ runAutoSellerLoop = function(singlePassOnly: boolean?)
 			if CONFIG.Mode == "booth" then
 				local gui, uNow, mNow = ensureSellUnitsTabOpen()
 				if not gui then
+					gui = reopenMarketplaceBoothIfNeeded()
+					if gui then
+						gui, uNow, mNow = ensureSellUnitsTabOpen()
+					end
+				end
+				if not gui then
 					logMsg("[WAIT] Open your Booth (Buy/Sell Units UI) to list units")
 				elseif uNow and mNow and uNow >= mNow then
 					logMsg(string.format("[DONE] Booth full (%d/%d)", uNow, mNow))
@@ -4299,14 +4322,15 @@ end
 -- ============================================================================
 -- KAIRO PLAZA • MODULAR ANIMATED HUD (log-free, smooth tweens, Anti-AFK)
 -- ============================================================================
+do
 local sg = Instance.new("ScreenGui")
 sg.Name = GUI_NAME
 sg.ResetOnSpawn = false
 sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 sg.Parent = PlayerGui
 
-local FULL_W = 444
-local FULL_H = 414
+local FULL_W = 452
+local FULL_H = 532
 local MINI_H = 44
 local isMinimized = false
 
@@ -4580,13 +4604,13 @@ local function makeSectionBlock(yPos: number, height: number, titleTxt: string):
 	return blk, rightTag
 end
 
--- BLOCK 1: Metrics & Live Status (y=10, h=92)
-local metricsBlk, liveStateLbl = makeSectionBlock(10, 92, "ЭКОНОМИКА И СТОЙКА")
+-- BLOCK 1: Metrics & Live Status (y=8, h=88)
+local metricsBlk, liveStateLbl = makeSectionBlock(8, 88, "ЭКОНОМИКА И СТОЙКА")
 liveStateLbl.Text = "Ready"
 
 local metricsGrid = Instance.new("Frame", metricsBlk)
-metricsGrid.Position = UDim2.fromOffset(4, 24)
-metricsGrid.Size = UDim2.new(1, -8, 1, -28)
+metricsGrid.Position = UDim2.fromOffset(4, 22)
+metricsGrid.Size = UDim2.new(1, -8, 1, -24)
 metricsGrid.BackgroundTransparency = 1
 
 local function makeMetricCol(xScale: number, wScale: number, titleTxt: string, valCol: Color3, hasRightSep: boolean)
@@ -4641,14 +4665,14 @@ local gemsValLbl, gemsSubLbl = makeMetricCol(0.00, 0.33, "Gems", C_CYAN, true)
 local coinsValLbl, coinsSubLbl = makeMetricCol(0.33, 0.33, "Coins", C_AMBER, true)
 local boothValLbl, boothSubLbl = makeMetricCol(0.66, 0.34, "Booth / Server", C_TEXT, false)
 
--- BLOCK 2: Primary Booth & Server Actions (y=110, h=102)
-local actionsBlk, queueStateLbl = makeSectionBlock(110, 102, "УПРАВЛЕНИЕ СТОЙКОЙ")
+-- BLOCK 2: Primary Booth & Server Actions (y=102, h=98)
+local actionsBlk, queueStateLbl = makeSectionBlock(102, 98, "УПРАВЛЕНИЕ СТОЙКОЙ")
 queueStateLbl.TextColor3 = C_MUTED
 queueStateLbl.Text = "Queue: 0 • Trash: 0"
 
 local actionRow = Instance.new("Frame", actionsBlk)
-actionRow.Position = UDim2.fromOffset(10, 25)
-actionRow.Size = UDim2.new(1, -20, 0, 34)
+actionRow.Position = UDim2.fromOffset(10, 23)
+actionRow.Size = UDim2.new(1, -20, 0, 32)
 actionRow.BackgroundTransparency = 1
 
 local startBtn = Instance.new("TextButton", actionRow)
@@ -4679,7 +4703,7 @@ attachHoverTween(hopNowBtn, function()
 end)
 
 local row3 = Instance.new("Frame", actionsBlk)
-row3.Position = UDim2.fromOffset(10, 64)
+row3.Position = UDim2.fromOffset(10, 60)
 row3.Size = UDim2.new(1, -20, 0, 30)
 row3.BackgroundTransparency = 1
 
@@ -4719,8 +4743,8 @@ attachHoverTween(relistAllBtn, function()
 	return S.relistingAll and Color3.fromRGB(14, 116, 144) or Color3.fromRGB(20, 36, 54)
 end)
 
--- BLOCK 3: Settings & Anti-AFK (y=220, h=128)
-local settingsBlk, vvxSummaryLbl = makeSectionBlock(220, 128, "НАСТРОЙКИ И ЗАЩИТА")
+-- BLOCK 3: Settings & Anti-AFK (y=206, h=122)
+local settingsBlk, vvxSummaryLbl = makeSectionBlock(206, 122, "НАСТРОЙКИ И ЗАЩИТА")
 vvxSummaryLbl.TextColor3 = C_MUTED
 vvxSummaryLbl.Text = "VVX syncing..."
 
@@ -4743,29 +4767,103 @@ local function makeSwitchBtn(parent: Instance, xS: number, wS: number, txt: stri
 end
 
 local row1 = Instance.new("Frame", settingsBlk)
-row1.Position = UDim2.fromOffset(10, 25)
-row1.Size = UDim2.new(1, -20, 0, 29)
+row1.Position = UDim2.fromOffset(10, 23)
+row1.Size = UDim2.new(1, -20, 0, 28)
 row1.BackgroundTransparency = 1
 local priceModeBtn, priceSt = makeSwitchBtn(row1, 0.00, 0.49, "Price: Beat Low")
 local multBtn, multSt = makeSwitchBtn(row1, 0.51, 0.49, "Step: -500")
 
 local row2 = Instance.new("Frame", settingsBlk)
-row2.Position = UDim2.fromOffset(10, 59)
-row2.Size = UDim2.new(1, -20, 0, 29)
+row2.Position = UDim2.fromOffset(10, 55)
+row2.Size = UDim2.new(1, -20, 0, 28)
 row2.BackgroundTransparency = 1
 local trashBtn, trashSt = makeSwitchBtn(row2, 0.00, 0.49, "<1K -> Coins: ON")
 local boothAutoBtn, boothAutoSt = makeSwitchBtn(row2, 0.51, 0.49, "Auto Booth: ON")
 
 local row4 = Instance.new("Frame", settingsBlk)
-row4.Position = UDim2.fromOffset(10, 93)
-row4.Size = UDim2.new(1, -20, 0, 29)
+row4.Position = UDim2.fromOffset(10, 87)
+row4.Size = UDim2.new(1, -20, 0, 28)
 row4.BackgroundTransparency = 1
 local autoHopBtn, autoHopSt = makeSwitchBtn(row4, 0.00, 0.49, "AutoHop: ON")
 local antiAfkBtn, antiAfkSt = makeSwitchBtn(row4, 0.51, 0.49, "Anti-AFK (20m): ON")
 
+-- BLOCK 4: Rich Players Gems Leaderboard (y=334, h=132)
+local richBlk, richSummaryLbl = makeSectionBlock(334, 132, "ИГРОКИ СЕРВЕРА (GEMS)")
+richSummaryLbl.TextColor3 = C_CYAN
+richSummaryLbl.Text = "Scanning..."
+
+local richScroll = Instance.new("ScrollingFrame", richBlk)
+richScroll.Position = UDim2.fromOffset(8, 22)
+richScroll.Size = UDim2.new(1, -16, 1, -26)
+richScroll.BackgroundTransparency = 1
+richScroll.BorderSizePixel = 0
+richScroll.ScrollBarThickness = 3
+richScroll.ScrollBarImageColor3 = C_BORDER
+richScroll.CanvasSize = UDim2.fromOffset(0, 0)
+richScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+local richLayout = Instance.new("UIListLayout", richScroll)
+richLayout.SortOrder = Enum.SortOrder.LayoutOrder
+richLayout.Padding = UDim.new(0, 2)
+
+local richRowPool: { { row: Frame, left: TextLabel, right: TextLabel } } = {}
+local lastRichRenderSig = ""
+local function refreshRichPlayersTable()
+	local list = S.serverRichList or {}
+	local sig = string.format("%d:%d:%d", #list, list[1] and list[1].gems or 0, S.serverTotalGems or 0)
+	if sig == lastRichRenderSig then return end
+	lastRichRenderSig = sig
+	richSummaryLbl.Text = string.format("Rich(10K+): %d • %s", S.serverRichBuyers or 0, formatCompact(S.serverTotalGems or 0))
+	local minR = tonumber(CONFIG.RichBuyerMinGems) or 10000
+	local totalShow = #list
+	for i = 1, math.max(totalShow, #richRowPool) do
+		local entry = list[i]
+		local item = richRowPool[i]
+		if entry then
+			if not item then
+				local r = Instance.new("Frame", richScroll)
+				r.Size = UDim2.new(1, -6, 0, 17)
+				r.BorderSizePixel = 0
+				Instance.new("UICorner", r).CornerRadius = UDim.new(0, 5)
+				local l = Instance.new("TextLabel", r)
+				l.Position = UDim2.fromOffset(6, 0)
+				l.Size = UDim2.new(0.68, -6, 1, 0)
+				l.BackgroundTransparency = 1
+				l.Font = Enum.Font.GothamMedium
+				l.TextSize = 10
+				l.TextXAlignment = Enum.TextXAlignment.Left
+				l.TextTruncate = Enum.TextTruncate.AtEnd
+				local rt = Instance.new("TextLabel", r)
+				rt.Position = UDim2.new(0.68, 0, 0, 0)
+				rt.Size = UDim2.new(0.32, -6, 1, 0)
+				rt.BackgroundTransparency = 1
+				rt.Font = Enum.Font.GothamBold
+				rt.TextSize = 10
+				rt.TextXAlignment = Enum.TextXAlignment.Right
+				item = { row = r, left = l, right = rt }
+				richRowPool[i] = item
+			end
+			item.row.LayoutOrder = i
+			item.row.Visible = true
+			item.row.BackgroundColor3 = (i % 2 == 1) and C_CARD or C_BLOCK
+			item.row.BackgroundTransparency = (i <= 3) and 0.15 or 0.45
+			local labelTxt = (entry.disp ~= entry.name)
+				and string.format("#%d  %s (@%s)", i, entry.disp, entry.name)
+				or string.format("#%d  %s", i, entry.name)
+			item.left.Text = labelTxt
+			item.right.Text = formatCompact(entry.gems) .. " 💎"
+			local col = (entry.gems >= 100000) and C_AMBER
+				or ((entry.gems >= minR) and C_CYAN or C_MUTED)
+			item.left.TextColor3 = (entry.gems >= minR) and C_TEXT or C_MUTED
+			item.right.TextColor3 = col
+		elseif item then
+			item.row.Visible = false
+		end
+	end
+end
+
 -- Clean Footer Pill (no logs, just compact protection & VVX status)
 local footerLbl = Instance.new("TextLabel", body)
-footerLbl.Position = UDim2.fromOffset(16, 353)
+footerLbl.Position = UDim2.fromOffset(16, 471)
 footerLbl.Size = UDim2.new(1, -32, 0, 14)
 footerLbl.BackgroundTransparency = 1
 footerLbl.Text = "Anti-AFK (20m+): ACTIVE  •  Resets: 0"
@@ -4883,6 +4981,7 @@ updateUI = function(skipStatsRefresh: boolean?)
 		S.lastRichScanAt = os.clock()
 		scanCurrentServerRichness()
 	end
+	refreshRichPlayersTable()
 	local curP = #Players:GetPlayers()
 	local maxP = math.max(curP, Players.MaxPlayers or 40)
 
@@ -4988,6 +5087,7 @@ task.spawn(function()
 		end
 	end
 end)
+end
 
 -- Anti-AFK (prevents 20-minute Roblox idle kick via Idled hook + 150s proactive reset)
 local function performAntiAfkNudge()
@@ -5117,9 +5217,9 @@ task.spawn(function()
 		end)
 		-- Auto-Hop watcher: scans live player Gems overhead; skips broke/AFK servers until a server with real Gem buyers is found
 		task.spawn(function()
-			task.wait(6.0)
+			task.wait(7.0)
 			while not RUN.cancelled do
-				if CONFIG.AutoHopEnabled and not S.hopping and not S.running and not S.atBooth and S.listedCount == 0 then
+				if CONFIG.AutoHopEnabled and not S.hopping and not S.running and not S.manualRun and not S.busyListing and not S.atBooth and S.listedCount == 0 then
 					local rich, _, totG, scanned = scanCurrentServerRichness()
 					local minR = tonumber(CONFIG.MinRichBuyers) or 5
 					local curP = #Players:GetPlayers()
