@@ -47,11 +47,6 @@ local CONFIG = {
 	PostListCooldown = 2.4,      -- авто-пауза КД после успешного выставления (сек, автоподстройка при КД)
 	PostUnlistCooldown = 1.9,    -- авто-пауза КД после снятия лота с продажи (сек)
 	LoopInterval = 4.0,          -- пауза цикла проверки новых юнитов / продаж
-	AutoUndercutStale = true,    -- авто-снижение цены, если лот долго не берут
-	StaleRepriceSec = 90,        -- через сколько секунд без покупки снижать цену
-	StaleDropPct = 0.06,         -- на сколько снижать цену за шаг (0.06 = -6%)
-	StaleMinFloorRatio = 0.60,   -- не опускать ниже 60% от стартовой цены
-	StaleMaxDrops = 6,           -- максимум авто-снижений для одного лота
 	SortMode = "rich_first",     -- "rich_first" | "cheap_first"
 	SkipEquipped = true,         -- не трогать юнитов из активного хотбара
 	Mode = "booth",              -- "booth" (UI Sell Units) | "auction" (Auction_List)
@@ -713,9 +708,6 @@ local function saveLearnedSpec()
 			sellTrash = CONFIG.SellTrashForCoins,
 			autoAtBooth = CONFIG.AutoTriggerAtBooth,
 			autoHop = CONFIG.AutoHopEnabled,
-			autoUndercutStale = CONFIG.AutoUndercutStale,
-			staleRepriceSec = CONFIG.StaleRepriceSec,
-			staleDropPct = CONFIG.StaleDropPct,
 		})
 		writefile(CONFIG.SaveFile, data)
 	end)
@@ -737,9 +729,6 @@ local function loadSavedConfig()
 			if type(dec.sellTrash) == "boolean" then CONFIG.SellTrashForCoins = dec.sellTrash end
 			if type(dec.autoAtBooth) == "boolean" then CONFIG.AutoTriggerAtBooth = dec.autoAtBooth end
 			if type(dec.autoHop) == "boolean" then CONFIG.AutoHopEnabled = dec.autoHop end
-			if type(dec.autoUndercutStale) == "boolean" then CONFIG.AutoUndercutStale = dec.autoUndercutStale end
-			if tonumber(dec.staleRepriceSec) then CONFIG.StaleRepriceSec = math.clamp(tonumber(dec.staleRepriceSec) :: number, 30, 600) end
-			if tonumber(dec.staleDropPct) then CONFIG.StaleDropPct = math.clamp(tonumber(dec.staleDropPct) :: number, 0.02, 0.25) end
 		end
 	end)
 end
@@ -3176,10 +3165,15 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 								end
 								if low == "duped" or low == "dupe" then cardDuped = true end
 								if low == "shiny" or low:match("^shiny%s+") then cardShiny = true end
-								if normUnitName(txt):find(wantNorm, 1, true) then
+								if normUnitName(txt) == wantNorm then
 									matchesName = true
 								end
-								if low ~= "n/a" and not low:find("/", 1, true) and not low:find("lv", 1, true) and not low:find("%", 1, true) then
+								local isPriceLabel = low:find("gem", 1, true)
+									or (sub.AbsolutePosition.Y >= card.AbsolutePosition.Y + sy * 0.45)
+								if isPriceLabel and low ~= "n/a"
+									and not low:find("/", 1, true) and not low:find("lv", 1, true) and not low:find("%", 1, true)
+									and not low:find("dps", 1, true) and not low:find("dmg", 1, true)
+									and not low:match("^x%d+") and not low:match("^#%d+") then
 									local p = parseNumberAbbrev(txt)
 									if p and p >= (tonumber(CONFIG.MinPrice) or 10) then
 										if low:find("gem", 1, true) or p > cardPrice then
@@ -3226,21 +3220,20 @@ local function scanBuyUnitsServerPrices(gui: ScreenGui): number
 end
 
 local function repriceStaleListings(gui: ScreenGui): number
-	if S.repricingBusy or RUN.cancelled then return 0 end
+	if S.repricingBusy or RUN.cancelled or CONFIG.PriceMode ~= "beat_lowest" then return 0 end
 	S.repricingBusy = true
 	local okRun, countDropped = pcall(function()
 		refreshCurrencyStats()
 		local now = os.clock()
-		local staleSec = tonumber(CONFIG.StaleRepriceSec) or 90
-		local dropPct = tonumber(CONFIG.StaleDropPct) or 0.06
-		local minRatio = tonumber(CONFIG.StaleMinFloorRatio) or 0.60
 		local compFloorRatio = tonumber(CONFIG.CompMinFloorRatio) or 0.45
-		local maxDrops = tonumber(CONFIG.StaleMaxDrops) or 6
 		local flatUndercut = tonumber(CONFIG.UndercutFlat) or 500
 		local hardMin = math.max(tonumber(CONFIG.MinPrice) or 10, tonumber(CONFIG.TrashGemThreshold) or 1000)
 
 		local due = {}
 		for _, meta in pairs(S.listingMeta) do
+			if (now - (meta.listedAt or now)) < 25 then
+				continue
+			end
 			local srvLow = getCachedServerLow(meta.name, meta.shiny, meta.duped)
 			if srvLow and srvLow > 0 and srvLow < meta.curPrice then
 				local compFloor = math.max(hardMin, roundNaturalPrice(meta.startPrice * compFloorRatio, hardMin))
@@ -3253,33 +3246,12 @@ local function repriceStaleListings(gui: ScreenGui): number
 						reason = string.format("SRV<%s (-%d)", formatCompact(meta.curPrice), flatUndercut),
 						priority = 1,
 					})
-					continue
-				end
-			end
-
-			if CONFIG.AutoUndercutStale and (now - meta.listedAt) >= staleSec and meta.drops < maxDrops and meta.curPrice > hardMin then
-				local floorPrice = math.max(hardMin, roundNaturalPrice(meta.startPrice * minRatio, hardMin))
-				if meta.curPrice > floorPrice then
-					local nextP = roundNaturalPrice(meta.curPrice * (1 - dropPct), floorPrice)
-					if nextP >= meta.curPrice then
-						local step = (meta.curPrice >= 100000 and 1000) or (meta.curPrice >= 1000 and 50) or 10
-						nextP = math.max(floorPrice, meta.curPrice - step)
-					end
-					if nextP < meta.curPrice then
-						table.insert(due, {
-							meta = meta,
-							nextPrice = nextP,
-							reason = string.format("DROP #%d", meta.drops + 1),
-							priority = 2,
-						})
-					end
 				end
 			end
 		end
 		if #due == 0 then return 0 end
 
 		table.sort(due, function(a, b)
-			if a.priority ~= b.priority then return a.priority < b.priority end
 			return a.meta.listedAt < b.meta.listedAt
 		end)
 		local dropped = 0
@@ -3315,8 +3287,6 @@ local function repriceStaleListings(gui: ScreenGui): number
 						task.wait(math.min(0.25, cdWait - wt))
 						wt += 0.25
 					end
-				else
-					meta.listedAt = os.clock() - math.max(0, staleSec - 30)
 				end
 			end
 		end
@@ -3638,7 +3608,7 @@ local function runAutoSellerLoop(singlePassOnly: boolean?)
 		CONFIG.Mode, CONFIG.PriceMode,
 		CONFIG.UndercutMode == "flat_500" and ("-" .. formatCompact(CONFIG.UndercutFlat)) or (math.floor(CONFIG.PriceMultiplier * 100) .. "%")))
 	while (S.running or singlePassOnly) and not RUN.cancelled do
-		if CONFIG.Mode == "booth" then
+		if CONFIG.Mode == "booth" and CONFIG.PriceMode == "beat_lowest" then
 			local guiNow = findMarketplaceGui()
 			if guiNow then
 				S.busyListing = false
@@ -3735,6 +3705,8 @@ local function runAutoSellerLoop(singlePassOnly: boolean?)
 		end
 	end
 	S.busyListing = false
+	S.lastServerScanAt = os.clock()
+	S.lastRepriceCheckAt = os.clock()
 	if singlePassOnly and not S.manualRun then S.running = false end
 	if updateUI then pcall(updateUI, false) end
 	logMsg("Auto-Seller pass finished")
@@ -4015,9 +3987,8 @@ local row1 = Instance.new("Frame", body)
 row1.Position = UDim2.fromOffset(12, 96)
 row1.Size = UDim2.new(1, -24, 0, 27)
 row1.BackgroundTransparency = 1
-local priceModeBtn, priceSt = makeSwitchBtn(row1, 0.00, 0.32, "Beat Low")
-local multBtn, multSt = makeSwitchBtn(row1, 0.34, 0.32, "Step -10%")
-local staleDropBtn, dropSt = makeSwitchBtn(row1, 0.68, 0.32, "Drop 90s -6%")
+local priceModeBtn, priceSt = makeSwitchBtn(row1, 0.00, 0.49, "Beat Low")
+local multBtn, multSt = makeSwitchBtn(row1, 0.51, 0.49, "Step -500")
 
 local row2 = Instance.new("Frame", body)
 row2.Position = UDim2.fromOffset(12, 128)
@@ -4150,24 +4121,6 @@ priceModeBtn.MouseButton1Click:Connect(function()
 	if updateUI then updateUI(true) end
 end)
 
-local STALE_PRESETS = {
-	{ on = true, sec = 60, pct = 0.08, label = "Drop 60s -8%" },
-	{ on = true, sec = 90, pct = 0.06, label = "Drop 90s -6%" },
-	{ on = true, sec = 120, pct = 0.05, label = "Drop 120s -5%" },
-	{ on = true, sec = 180, pct = 0.10, label = "Drop 180s -10%" },
-	{ on = false, sec = 90, pct = 0.06, label = "Drop: OFF" },
-}
-local staleIdx = 2
-staleDropBtn.MouseButton1Click:Connect(function()
-	staleIdx = (staleIdx % #STALE_PRESETS) + 1
-	local p = STALE_PRESETS[staleIdx]
-	CONFIG.AutoUndercutStale = p.on
-	CONFIG.StaleRepriceSec = p.sec
-	CONFIG.StaleDropPct = p.pct
-	saveLearnedSpec()
-	if updateUI then updateUI(true) end
-end)
-
 autoHopBtn.MouseButton1Click:Connect(function()
 	CONFIG.AutoHopEnabled = not CONFIG.AutoHopEnabled
 	saveLearnedSpec()
@@ -4251,14 +4204,10 @@ updateUI = function(skipStatsRefresh: boolean?)
 	modeBtn.Text = CONFIG.Mode == "booth" and "Booth UI" or "Auction"
 	priceModeBtn.Text = CONFIG.PriceMode == "beat_lowest" and "Beat Low" or "Vaulted"
 	autoHopBtn.Text = CONFIG.AutoHopEnabled and "AutoHop: ON" or "AutoHop: OFF"
-	staleDropBtn.Text = CONFIG.AutoUndercutStale
-		and string.format("Drop %ds -%d%%", math.floor(CONFIG.StaleRepriceSec), math.floor(CONFIG.StaleDropPct * 100 + 0.5))
-		or "Drop: OFF"
 	hopNowBtn.Text = S.hopping and "Hopping..." or "Hop Srv ↗"
 
 	styleToggle(priceModeBtn, priceSt, true, C_CYAN)
 	styleToggle(multBtn, multSt, true, C_BORDER)
-	styleToggle(staleDropBtn, dropSt, CONFIG.AutoUndercutStale, Color3.fromRGB(251, 146, 60))
 	styleToggle(trashBtn, trashSt, CONFIG.SellTrashForCoins, Color3.fromRGB(251, 191, 36))
 	styleToggle(boothAutoBtn, boothAutoSt, CONFIG.AutoTriggerAtBooth, C_CYAN)
 	styleToggle(autoHopBtn, autoHopSt, CONFIG.AutoHopEnabled, Color3.fromRGB(74, 222, 128))
@@ -4335,7 +4284,7 @@ task.spawn(function()
 					logMsg("Booth UI opened -> starting audit & quick-sell!")
 					S.running = true
 					task.spawn(runAutoSellerLoop, true)
-				elseif near and not S.running and not S.repricingBusy and not S.unlistingAll
+				elseif near and CONFIG.PriceMode == "beat_lowest" and not S.running and not S.repricingBusy and not S.unlistingAll
 					and (os.clock() - (S.lastRepriceCheckAt or 0) >= 5.0) then
 					S.lastRepriceCheckAt = os.clock()
 					local mpNow = findMarketplaceGui()
@@ -4344,14 +4293,14 @@ task.spawn(function()
 							scanBuyUnitsServerPrices(mpNow)
 						end
 						local needReprice = false
-						local staleSec = tonumber(CONFIG.StaleRepriceSec) or 90
 						local now = os.clock()
 						for _, meta in pairs(S.listingMeta) do
-							local srvLow = getCachedServerLow(meta.name, meta.shiny, meta.duped)
-							if (srvLow and srvLow > 0 and srvLow < meta.curPrice)
-								or (CONFIG.AutoUndercutStale and (now - meta.listedAt) >= staleSec) then
-								needReprice = true
-								break
+							if (now - (meta.listedAt or now)) >= 25 then
+								local srvLow = getCachedServerLow(meta.name, meta.shiny, meta.duped)
+								if srvLow and srvLow > 0 and srvLow < meta.curPrice then
+									needReprice = true
+									break
+								end
 							end
 						end
 						if needReprice then
