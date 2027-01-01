@@ -645,6 +645,10 @@ local S = {
 	origFire = nil :: any,
 	origInvoke = nil :: any,
 	hopping = false,
+	continuousHop = false,
+	hopAttempt = 0,
+	teleportQueued = false,
+	failedJobUntil = {} :: { [string]: number },
 	failedJobIds = {} :: { [string]: boolean },
 	uiStatus = "Idle",
 	startGems = nil :: number?,
@@ -3487,13 +3491,22 @@ end
 -- ============================================================================
 -- SERVER AUTO-HOP TO LARGEST POPULATED PLAZA SERVER
 -- ============================================================================
-local function findBestLargerServer(minGain: number): ({ jobId: string, players: number, maxPlayers: number, source: string, placeKind: string? }?, string?)
+local function isServerOnCooldown(jobId: string, now: number): boolean
+	if S.failedJobIds[jobId] then return true end
+	local untilT = S.failedJobUntil[jobId]
+	return untilT ~= nil and untilT > now
+end
+
+local function findCrowdedServers(minGain: number, allowFull: boolean): ({ { jobId: string, players: number, maxPlayers: number, listings: number, source: string, placeKind: string? } }, string?)
 	local curPlayers = #Players:GetPlayers()
 	local maxP = math.max(curPlayers + 1, Players.MaxPlayers or 40)
+	local now = os.clock()
+	local byId: { [string]: { jobId: string, players: number, maxPlayers: number, listings: number, source: string, placeKind: string? } } = {}
+	local allById: { [string]: { jobId: string, players: number, maxPlayers: number, listings: number, source: string, placeKind: string? } } = {}
 
-	-- Source 1: Game's native ServersManager_Servers replica (verified in ttd.rbxlx ServerListHandler)
+	-- Source 1: Game's native ServersManager_Servers replica
 	if S.framework and S.patchOk then
-		local okRep, bestGame = pcall(function()
+		pcall(function()
 			local repMod = S.framework:WaitForModule("Replicate")
 			local univ = S.framework:WaitForModule("Universe")
 			local isPro = univ and type(univ.IsInAllowedPlaces) == "function" and univ:IsInAllowedPlaces({ "TradingPlazaPro" })
@@ -3501,64 +3514,78 @@ local function findBestLargerServer(minGain: number): ({ jobId: string, players:
 			local srvRep = repMod and repMod:WaitForReplica("ServersManager_Servers")
 			local srvData = srvRep and srvRep:GetData()
 			local list = srvData and srvData.servers
-			if type(list) ~= "table" then return nil end
+			if type(list) ~= "table" then return end
 
-			local best = nil
 			for _, v in pairs(list) do
-				if type(v) == "table" and type(v.jobid) == "string" and v.jobid ~= "" and v.jobid ~= game.JobId and not S.failedJobIds[v.jobid] then
+				if type(v) == "table" and type(v.jobid) == "string" and v.jobid ~= "" and v.jobid ~= game.JobId and not isServerOnCooldown(v.jobid, now) then
 					local pc = tonumber(v.players) or 0
-					if pc < maxP and pc >= (curPlayers + minGain) then
-						if not best or pc > best.players or (pc == best.players and (tonumber(v.listings) or 0) > best.listings) then
-							best = {
-								jobId = v.jobid,
-								players = pc,
-								maxPlayers = maxP,
-								listings = tonumber(v.listings) or 0,
-								source = "native",
-								placeKind = placeKind,
-							}
-						end
+					local entry = {
+						jobId = v.jobid,
+						players = pc,
+						maxPlayers = maxP,
+						listings = tonumber(v.listings) or 0,
+						source = "native",
+						placeKind = placeKind,
+					}
+					if allowFull and pc >= 1 then allById[v.jobid] = entry end
+					local okCount = allowFull
+						and (pc >= math.max(1, math.floor(maxP * 0.65)))
+						or (pc < maxP and pc >= (curPlayers + minGain))
+					if okCount then
+						byId[v.jobid] = entry
 					end
 				end
 			end
-			return best
 		end)
-		if okRep and type(bestGame) == "table" then
-			return bestGame, nil
-		end
 	end
 
-	-- Source 2: Fallback to Roblox Public Servers API (sorted descending by player count)
-	local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100", game.PlaceId)
-	local dec = httpGetJson(url)
-	if type(dec) ~= "table" or type(dec.data) ~= "table" then
-		return nil, "no server list available"
-	end
-	local best = nil
-	for _, srv in ipairs(dec.data) do
-		if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" and srv.id ~= game.JobId and not S.failedJobIds[srv.id] then
-			local pc = tonumber(srv.playing) or 0
-			local mp = tonumber(srv.maxPlayers) or maxP
-			if pc < mp and pc >= (curPlayers + minGain) then
-				if not best or pc > best.players then
-					best = {
+	-- Source 2: Roblox Public Servers API (sorted descending so full/overcrowded servers come first)
+	local needApi = allowFull or (next(byId) == nil)
+	if needApi then
+		local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100", game.PlaceId)
+		local dec = httpGetJson(url)
+		if type(dec) == "table" and type(dec.data) == "table" then
+			for _, srv in ipairs(dec.data) do
+				if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" and srv.id ~= game.JobId and not isServerOnCooldown(srv.id, now) then
+					local pc = tonumber(srv.playing) or 0
+					local mp = tonumber(srv.maxPlayers) or maxP
+					local entry = {
 						jobId = srv.id,
 						players = pc,
 						maxPlayers = mp,
+						listings = 0,
 						source = "roblox_api",
 						placeKind = nil,
 					}
+					if allowFull and pc >= 1 and not allById[srv.id] then allById[srv.id] = entry end
+					local okCount = allowFull
+						and (pc >= math.max(1, math.floor(mp * 0.65)))
+						or (pc < mp and pc >= (curPlayers + minGain))
+					if okCount and not byId[srv.id] then
+						byId[srv.id] = entry
+					end
 				end
 			end
 		end
 	end
-	if not best then
-		return nil, string.format("no server bigger than %d (+%d)", curPlayers, minGain)
+
+	local chosenMap = (next(byId) ~= nil) and byId or (allowFull and allById or byId)
+	local out = {}
+	for _, entry in pairs(chosenMap) do
+		table.insert(out, entry)
 	end
-	return best, nil
+	table.sort(out, function(a, b)
+		if a.players ~= b.players then return a.players > b.players end
+		return a.listings > b.listings
+	end)
+	if #out == 0 then
+		return out, allowFull and "all full servers on brief cooldown" or string.format("no server bigger than %d (+%d)", curPlayers, minGain)
+	end
+	return out, nil
 end
 
 local function queueSelfOnTeleport()
+	if S.teleportQueued then return true end
 	local qtp = (type(queue_on_teleport) == "function" and queue_on_teleport)
 		or (type(queueonteleport) == "function" and queueonteleport)
 		or (syn and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
@@ -3569,17 +3596,20 @@ local function queueSelfOnTeleport()
 		task.wait(1.0)
 		loadstring(game:HttpGet("https://raw.githubusercontent.com/ormantaevdaryn-blip/kairo-ttd-hub/main/plaza.lua?t=" .. tostring(os.time())))()
 	]]
-	return pcall(qtp, code)
+	local okQ = pcall(qtp, code)
+	if okQ then S.teleportQueued = true end
+	return okQ
 end
 
 local function hopToLargerServer(forceNow: boolean)
-	if S.hopping or RUN.cancelled then return end
+	if S.hopping or S.continuousHop or RUN.cancelled then return end
 	local curPlayers = #Players:GetPlayers()
 	local minGain = forceNow and 1 or (tonumber(CONFIG.MinHopGain) or 4)
 	S.hopping = true
 	logMsg(string.format("[HOP] Searching bigger server (now %d/%d)...", curPlayers, Players.MaxPlayers or 40))
 
-	local best, err = findBestLargerServer(minGain)
+	local candidates, err = findCrowdedServers(minGain, false)
+	local best = candidates[1]
 	if not best then
 		S.hopping = false
 		logMsg("[HOP] " .. tostring(err or "Current server is already top populated"))
@@ -3591,10 +3621,10 @@ local function hopToLargerServer(forceNow: boolean)
 		best.players, best.maxPlayers, best.source, queued and ", auto-reload queued" or ""))
 	local failConn: RBXScriptConnection? = nil
 	failConn = TeleportService.TeleportInitFailed:Connect(function(_, result)
-		S.failedJobIds[best.jobId] = true
+		S.failedJobUntil[best.jobId] = os.clock() + 30
 		S.hopping = false
 		if failConn then failConn:Disconnect() end
-		logMsg("[HOP] Failed (" .. tostring(result) .. "), blacklisted server")
+		logMsg("[HOP] Failed (" .. tostring(result) .. "), cooling down server")
 	end)
 
 	local jumped = false
@@ -3606,7 +3636,7 @@ local function hopToLargerServer(forceNow: boolean)
 			TeleportService:TeleportToPlaceInstance(game.PlaceId, best.jobId, LocalPlayer)
 		end)
 		if not okTp then
-			S.failedJobIds[best.jobId] = true
+			S.failedJobUntil[best.jobId] = os.clock() + 30
 			if failConn then failConn:Disconnect() end
 			S.hopping = false
 			logMsg("[HOP] Teleport error: " .. tostring(errTp))
@@ -3614,7 +3644,88 @@ local function hopToLargerServer(forceNow: boolean)
 	end
 	task.delay(10, function()
 		if failConn then failConn:Disconnect() end
+		if not S.continuousHop then S.hopping = false end
+	end)
+end
+
+local function toggleContinuousHop()
+	if S.continuousHop then
+		S.continuousHop = false
 		S.hopping = false
+		logMsg("[HOP] Stopped continuous crowded-server hop")
+		if updateUI then pcall(updateUI, true) end
+		return
+	end
+	if RUN.cancelled then return end
+	S.continuousHop = true
+	S.hopping = true
+	S.hopAttempt = 0
+	S.failedJobUntil = {}
+	local queued = queueSelfOnTeleport()
+	logMsg("[HOP] Continuous crowded-server hop ON" .. (queued and " (auto-reload queued)" or ""))
+	if updateUI then pcall(updateUI, true) end
+
+	task.spawn(function()
+		while S.continuousHop and not RUN.cancelled do
+			S.hopAttempt += 1
+			if updateUI then pcall(updateUI, true) end
+			dismissOkayPopupIfAny()
+
+			local candidates = findCrowdedServers(0, true)
+			if #candidates == 0 then
+				S.failedJobUntil = {}
+				logMsg("[HOP] Retrying top full servers...")
+				local wt = 0
+				while wt < 1.0 and S.continuousHop and not RUN.cancelled do
+					task.wait(0.15)
+					wt += 0.15
+				end
+				continue
+			end
+
+			local best = candidates[1]
+			S.failedJobUntil[best.jobId] = os.clock() + 10
+			logMsg(string.format("[HOP #%d] Trying full/crowded %d/%d (%s)...",
+				S.hopAttempt, best.players, best.maxPlayers, best.source))
+
+			local attemptDone = false
+			local failConn: RBXScriptConnection? = nil
+			failConn = TeleportService.TeleportInitFailed:Connect(function(_, result)
+				attemptDone = true
+				logMsg(string.format("[HOP #%d] %s -> next crowded server", S.hopAttempt, tostring(result)))
+			end)
+
+			local jumped = false
+			if best.source == "native" and best.placeKind and S.origFire and S.patchOk and (S.hopAttempt % 2 == 1) then
+				jumped = pcall(S.origFire, "ServerList_JoinJobId", best.jobId, best.placeKind)
+			end
+			if not jumped then
+				local okTp, errTp = pcall(function()
+					TeleportService:TeleportToPlaceInstance(game.PlaceId, best.jobId, LocalPlayer)
+				end)
+				if not okTp then
+					attemptDone = true
+					logMsg(string.format("[HOP #%d] Error: %s", S.hopAttempt, tostring(errTp)))
+				end
+			end
+
+			local waitDeadline = os.clock() + 2.8
+			while os.clock() < waitDeadline and S.continuousHop and not RUN.cancelled and not attemptDone do
+				if findOkayPopup() then
+					dismissOkayPopupIfAny()
+					attemptDone = true
+					break
+				end
+				task.wait(0.15)
+			end
+			if failConn then failConn:Disconnect() end
+
+			if S.continuousHop and not RUN.cancelled then
+				task.wait(0.35)
+			end
+		end
+		S.hopping = false
+		if updateUI then pcall(updateUI, true) end
 	end)
 end
 
@@ -4009,7 +4120,9 @@ local hopSt = Instance.new("UIStroke", hopNowBtn)
 hopSt.Color = Color3.fromRGB(124, 58, 237)
 hopSt.Thickness = 1
 hopSt.Transparency = 0.45
-attachHoverTween(hopNowBtn, function() return C_CARD end)
+attachHoverTween(hopNowBtn, function()
+	return S.continuousHop and Color3.fromRGB(127, 29, 29) or C_CARD
+end)
 
 -- Clean 2x3 Control Grid (neutral surfaces + subtle border accent when active)
 local function makeSwitchBtn(parent: Instance, xS: number, wS: number, txt: string): (TextButton, UIStroke)
@@ -4175,7 +4288,7 @@ autoHopBtn.MouseButton1Click:Connect(function()
 end)
 
 hopNowBtn.MouseButton1Click:Connect(function()
-	task.spawn(hopToLargerServer, true)
+	toggleContinuousHop()
 end)
 
 unlistAllBtn.MouseButton1Click:Connect(function()
@@ -4251,7 +4364,11 @@ updateUI = function(skipStatsRefresh: boolean?)
 	modeBtn.Text = CONFIG.Mode == "booth" and "Booth UI" or "Auction"
 	priceModeBtn.Text = CONFIG.PriceMode == "beat_lowest" and "Beat Low" or "Vaulted"
 	autoHopBtn.Text = CONFIG.AutoHopEnabled and "AutoHop: ON" or "AutoHop: OFF"
-	hopNowBtn.Text = S.hopping and "Hopping..." or "Hop Srv ↗"
+	hopNowBtn.Text = S.continuousHop and string.format("Stop (%d)", math.max(1, S.hopAttempt))
+		or (S.hopping and "Hopping..." or "Hop Srv ↗")
+	hopNowBtn.BackgroundColor3 = S.continuousHop and Color3.fromRGB(127, 29, 29) or C_CARD
+	hopNowBtn.TextColor3 = S.continuousHop and C_TEXT or Color3.fromRGB(196, 181, 253)
+	hopSt.Color = S.continuousHop and C_RED or Color3.fromRGB(124, 58, 237)
 
 	styleToggle(priceModeBtn, priceSt, true, C_CYAN)
 	styleToggle(multBtn, multSt, true, C_BORDER)
