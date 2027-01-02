@@ -41,11 +41,13 @@ local CONFIG = {
 	AutoRepriceIntervalSec = 300,-- интервал авто-перепарса сервера (300с = 5 минут)
 	AutoRepriceUndercut = 100,   -- на сколько гемов дешевле выставлять при 5-минутном перепарсе
 	LowDemandEnabled = true,     -- смотреть ликвидность (Demand) на VaultedValuesX
-	LowDemandMax = 1,            -- если ликвидность 1/10 -> снижать цену
-	LowDemandMultiplier = 0.5,   -- в 2 раза меньше цены для юнитов с ликвидностью 1/10
+	LowDemandMax = 2,            -- слабый спрос (<=2/10, если не ушёл в мусор) -> скидка 50%
+	LowDemandMultiplier = 0.5,   -- в 2 раза меньше цены для слаболиквидных юнитов
 	CompMinFloorRatio = 0.45,    -- мин. порог цены при конкурентной подрезке под сервер (45% от старта)
-	TrashGemThreshold = 1000,    -- всё дешевле 1000 Gems продаётся за Coins через SellTroops
-	SellTrashForCoins = true,    -- продавать мусор (< 1000 Gems) за Coins перед выставлением
+	TrashGemThreshold = 10000,   -- всё дешевле 10,000 Gems продаётся за Coins через SellTroops
+	TrashIlliquidEnabled = true, -- неликвид с низким спросом (<= TrashIlliquidMaxDemand) сразу в мусор за Coins
+	TrashIlliquidMaxDemand = 1,  -- порог неликвида (<= 1/10: 0/10, 0.1/10, 1/10 -> Coins; 2 = также <= 2/10)
+	SellTrashForCoins = true,    -- продавать мусор (< 10K Gems и неликвид) за Coins перед выставлением
 	AutoTriggerAtBooth = true,   -- авто-запуск при подходе к стойке / открытии GUI стойки
 	BoothDetectRadius = 16,      -- дистанция подхода к стойке в стадах
 	MinPrice = 10,               -- минимум Gems за лот при выставлении (если lowest маленький, например 200)
@@ -669,6 +671,7 @@ local S = {
 	currentCoins = 0,
 	coinsEarned = 0,
 	trashSoldCount = 0,
+	unsellableTrashUids = {} :: { [any]: boolean },
 	listedCount = 0,
 	listedMaxSlots = 10,
 	listedValueSum = 0,
@@ -741,6 +744,8 @@ local function saveLearnedSpec()
 			minPrice = CONFIG.MinPrice,
 			mode = CONFIG.Mode,
 			sellTrash = CONFIG.SellTrashForCoins,
+			trashIlliquidEnabled = CONFIG.TrashIlliquidEnabled,
+			trashIlliquidMax = CONFIG.TrashIlliquidMaxDemand,
 			autoAtBooth = CONFIG.AutoTriggerAtBooth,
 			autoHop = CONFIG.AutoHopEnabled,
 			antiAfk = CONFIG.AntiAfkEnabled,
@@ -765,6 +770,8 @@ local function loadSavedConfig()
 			if tonumber(dec.minPrice) then CONFIG.MinPrice = math.max(1, math.floor(tonumber(dec.minPrice) :: number)) end
 			if dec.mode == "booth" or dec.mode == "auction" then CONFIG.Mode = dec.mode end
 			if type(dec.sellTrash) == "boolean" then CONFIG.SellTrashForCoins = dec.sellTrash end
+			if type(dec.trashIlliquidEnabled) == "boolean" then CONFIG.TrashIlliquidEnabled = dec.trashIlliquidEnabled end
+			if tonumber(dec.trashIlliquidMax) then CONFIG.TrashIlliquidMaxDemand = math.clamp(tonumber(dec.trashIlliquidMax) :: number, 0, 3) end
 			if type(dec.autoAtBooth) == "boolean" then CONFIG.AutoTriggerAtBooth = dec.autoAtBooth end
 			if type(dec.autoHop) == "boolean" then CONFIG.AutoHopEnabled = dec.autoHop end
 			if type(dec.antiAfk) == "boolean" then CONFIG.AntiAfkEnabled = dec.antiAfk end
@@ -1111,17 +1118,31 @@ local function extractVvxNumber(rawVal: any): number
 	return 0
 end
 
-local function parseDemandScore(rawVal: any): number?
+local function parseDemandScore(rawVal: any, allowBareZero: boolean?): number?
 	if type(rawVal) == "number" then
-		local n = math.floor(rawVal)
-		return (n >= 1 and n <= 10) and n or nil
+		if rawVal < 0 or rawVal > 10 then return nil end
+		if rawVal == 0 and allowBareZero == false then return nil end
+		return rawVal
 	end
 	if type(rawVal) == "string" then
-		local s = stripRichText(rawVal):lower()
-		if s == "" or s == "n/a" or s == "0" then return nil end
-		local numStr = s:match("^(%d+)%s*/%s*10") or s:match("^(%d+)$")
-		local n = numStr and tonumber(numStr) or nil
-		if n and n >= 1 and n <= 10 then return n end
+		local s = stripRichText(rawVal):lower():gsub("^%s+", ""):gsub("%s+$", "")
+		if s == "" or s == "n/a" or s == "na" or s == "?/10" or s == "/10" or s == "-" then
+			return nil
+		end
+		local slashNum = s:match("^(%d+%.?%d*)%s*/%s*10")
+		if slashNum then
+			local n = tonumber(slashNum)
+			if n and n >= 0 and n <= 10 then return n end
+			return nil
+		end
+		local bareNum = s:match("^(%d+%.?%d*)$")
+		if bareNum then
+			local n = tonumber(bareNum)
+			if n and n >= 0 and n <= 10 then
+				if n == 0 and allowBareZero == false then return nil end
+				return n
+			end
+		end
 	end
 	return nil
 end
@@ -1151,8 +1172,8 @@ local function applyVvxItems(items: { any }, sourceLabel: string): number
 			local sv = fields.shinyValue or 0
 			local dsv = fields.shinyDuped or 0
 			local rv = type(it.rawValues) == "table" and it.rawValues or nil
-			local dem = rv and parseDemandScore(rv.demand) or nil
-			local sDem = rv and parseDemandScore(rv.shinyDemand) or nil
+			local dem = rv and parseDemandScore(rv.demand, true) or nil
+			local sDem = rv and parseDemandScore(rv.shinyDemand, false) or nil
 			-- Protect basic/cheap Legendary overrides (Speaker Van / Lifeguard Speakerman) from anomalous website rows if needed
 			local key = normUnitName(it.name)
 			if key ~= "" and (v > 0 or dv > 0 or sv > 0 or dsv > 0) then
@@ -1271,6 +1292,13 @@ local function computeListingPrice(itemId: string, rarity: string, shiny: boolea
 	local dsv = (live and live.dsv or 0)
 	local effDemand: number? = live and (shiny and (live.shinyDemand or live.demand) or live.demand) or nil
 
+	-- Guard low-rarity built-in units (Basic/Uncommon/Rare) from anomalous website inflated rows (e.g. Basic Speakerman 500K)
+	if not shiny and p and p.v > 0 and p.v < 10000 and (p.r == "Basic" or p.r == "Uncommon" or p.r == "Rare") then
+		if v > p.v * 20 and (effDemand == nil or effDemand <= 2) then
+			v = p.v
+		end
+	end
+
 	local base = 0
 	local source = live and "vvx_live" or (p and "builtin" or "rarity")
 
@@ -1315,10 +1343,23 @@ local function computeListingPrice(itemId: string, rarity: string, shiny: boolea
 		if duped then base = math.floor(base * 0.45) end
 	end
 	local minP = tonumber(CONFIG.MinPrice) or 100
-	local isLowDem = CONFIG.LowDemandEnabled and effDemand ~= nil and effDemand >= 1 and effDemand <= (tonumber(CONFIG.LowDemandMax) or 1)
+	local isLowDem = CONFIG.LowDemandEnabled and effDemand ~= nil and effDemand >= 0 and effDemand <= (tonumber(CONFIG.LowDemandMax) or 2)
 	local effMult = isLowDem and (tonumber(CONFIG.LowDemandMultiplier) or 0.5) or (tonumber(CONFIG.PriceMultiplier) or 0.95)
 	local target = roundNaturalPrice(base * effMult, minP)
 	return target, base, source, effDemand
+end
+
+local function isUnitTrashOrIlliquid(marketBase: number?, targetPrice: number?, demand: number?): (boolean, string)
+	local threshold = tonumber(CONFIG.TrashGemThreshold) or 10000
+	if CONFIG.TrashIlliquidEnabled and demand ~= nil and demand <= (tonumber(CONFIG.TrashIlliquidMaxDemand) or 1) then
+		return true, "illiquid"
+	end
+	local mb = tonumber(marketBase) or 0
+	local tp = tonumber(targetPrice) or 0
+	if (mb > 0 and mb < threshold) or (tp > 0 and tp < threshold) then
+		return true, "under_10k"
+	end
+	return false, ""
 end
 
 -- Check suspiciously cheap server price (< 50% of market) directly against live vaultedvaluesx.com
@@ -1378,7 +1419,6 @@ local function auditInventory(): ({ any }, { any })
 	if not okAll or type(all) ~= "table" then return {}, {} end
 
 	local trashList, sellList = {}, {}
-	local threshold = tonumber(CONFIG.TrashGemThreshold) or 1000
 	for _, row in pairs(all) do
 		if type(row) == "table" then
 			local cat, itemId, uid, copyData = row[1], tostring(row[2] or ""), row[3], row[4]
@@ -1437,8 +1477,12 @@ local function auditInventory(): ({ any }, { any })
 							demand = dem,
 							source = src,
 						}
-						if marketBase < threshold then
-							table.insert(trashList, entry)
+						local isTrashUnit, trashReason = isUnitTrashOrIlliquid(marketBase, price, dem)
+						if isTrashUnit then
+							if not S.unsellableTrashUids[uid] then
+								entry.trashReason = trashReason
+								table.insert(trashList, entry)
+							end
 						else
 							local transferable = true
 							if type(S.inventory.CanBeTransferred) == "function" then
@@ -1455,18 +1499,21 @@ local function auditInventory(): ({ any }, { any })
 		end
 	end
 
-	-- Самый дешёвый кал (< 1000 Gems) — самым первым на слив за Coins
+	-- Самый дешёвый мусор / неликвид — самым первым на слив за Coins
 	table.sort(trashList, function(a, b)
 		if a.marketBase ~= b.marketBase then return a.marketBase < b.marketBase end
 		return tostring(a.uid) < tostring(b.uid)
 	end)
 
-	-- Ликвид (>= 1000 Gems) — либо самый дорогой первым, либо по порядку цены
+	-- Ликвид (>= 10K Gems и нормальный спрос) — сначала самый дорогой (с приоритетом более ликвидного при равной цене)
 	table.sort(sellList, function(a, b)
 		if a.price ~= b.price then
 			if CONFIG.SortMode == "cheap_first" then return a.price < b.price end
 			return a.price > b.price
 		end
+		local da = tonumber(a.demand) or 3
+		local db = tonumber(b.demand) or 3
+		if da ~= db then return da > db end
 		return tostring(a.uid) < tostring(b.uid)
 	end)
 
@@ -1507,8 +1554,23 @@ local function sellTrashUnitsForCoins(trashList: { any }): number
 	task.wait(0.35)
 	refreshCurrencyStats()
 	local gained = math.max(0, S.currentCoins - coinsBefore)
+	-- Remember unsellable starter units if inventory still retains them with 0 coins gained
+	if gained == 0 and soldTotal > 0 and S.inventory then
+		local okCur, curAll = pcall(S.inventory.GetAllCopies, { "Troops" })
+		if okCur and type(curAll) == "table" then
+			local remain = {}
+			for _, r in pairs(curAll) do
+				if type(r) == "table" and r[3] ~= nil then remain[r[3]] = true end
+			end
+			for _, tEntry in ipairs(trashList) do
+				if remain[tEntry.uid] then
+					S.unsellableTrashUids[tEntry.uid] = true
+				end
+			end
+		end
+	end
 	if soldTotal > 0 then
-		logMsg(string.format("[COINS] Sold %d trash (<1K Gems) -> +%s Coins!", soldTotal, formatComma(gained)))
+		logMsg(string.format("[COINS] Sold %d trash (<10K/неликв) -> +%s Coins!", soldTotal, formatComma(gained)))
 	end
 	return soldTotal
 end
@@ -2670,7 +2732,7 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 	local minP = tonumber(CONFIG.MinPrice) or 10
 	local sitePriceNow, _, _, liveDem = computeListingPrice(tostring(unit.itemId or ""), tostring(unit.rarity or ""), unit.shiny == true, unit.duped == true, unit.name)
 	local effDemand = liveDem or unit.demand
-	local isLowDemand = CONFIG.LowDemandEnabled and effDemand ~= nil and effDemand >= 1 and effDemand <= (tonumber(CONFIG.LowDemandMax) or 1)
+	local isLowDemand = CONFIG.LowDemandEnabled and effDemand ~= nil and effDemand >= 0 and effDemand <= (tonumber(CONFIG.LowDemandMax) or 2)
 	local lowDemMult = tonumber(CONFIG.LowDemandMultiplier) or 0.5
 	local marketTarget = math.max(minP, (sitePriceNow > 0) and sitePriceNow or (unit.price or minP))
 	local cachedComp = getCachedServerLow(unit.name, unit.shiny, unit.duped)
@@ -2728,12 +2790,13 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 					-- Guard Shiny unit if server lowest only reflects cheap Regular copy
 					chosen = marketTarget
 				else
-					chosen = p
+					-- Never list OVER VaultedValuesX fair/low-demand market price because of an overpriced troll server listing
+					chosen = (marketTarget > 0) and math.min(p, marketTarget) or p
 				end
 				if isLowDemand and not ownMin then
 					local halfSrv = math.max(minP, roundNaturalPrice(serverLow * lowDemMult, minP))
 					chosen = math.min(chosen, marketTarget, halfSrv)
-					logMsg(string.format("[1/10] %s: спрос 1/10 -> 50%% = %s Gems", tostring(unit.name), formatCompact(chosen)))
+					logMsg(string.format("[LOW] %s (%.1f/10): цена %s Gems", tostring(unit.name), tonumber(effDemand) or 0, formatCompact(chosen)))
 				end
 			end
 		end
@@ -2741,7 +2804,7 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 		-- Server lowest temporarily missing/N/A: keep consistent with our existing booth price
 		chosen = unit.duped and math.min(ownMin, marketTarget) or ownMin
 	else
-		-- Unit is NOT listed on this server at all -> fetch fresh price directly from vaultedvaluesx.com & list at site value (or 50% if demand 1/10)
+		-- Unit is NOT listed on this server at all -> fetch fresh price directly from vaultedvaluesx.com & list at site value (or 50% if low demand)
 		local nowC = os.clock()
 		if (S.vvxSource ~= "live" or (nowC - (S.lastVvxSyncAt or 0)) > 180) and (nowC - (S.lastSiteFetchNoServerAt or 0)) >= 20 then
 			S.lastSiteFetchNoServerAt = nowC
@@ -2749,7 +2812,7 @@ local function computeQuickPriceForModal(unit: any, lowestVal: number?): number
 		end
 		local _, siteBase, siteSrc, siteDem = computeListingPrice(tostring(unit.itemId or ""), tostring(unit.rarity or ""), unit.shiny == true, unit.duped == true, unit.name)
 		local demNow = siteDem or effDemand
-		local lowDemNow = CONFIG.LowDemandEnabled and demNow ~= nil and demNow >= 1 and demNow <= (tonumber(CONFIG.LowDemandMax) or 1)
+		local lowDemNow = CONFIG.LowDemandEnabled and demNow ~= nil and demNow >= 0 and demNow <= (tonumber(CONFIG.LowDemandMax) or 2)
 		if siteBase > 0 then
 			local multSite = lowDemNow and lowDemMult or 1.0
 			chosen = math.max(minP, roundNaturalPrice(siteBase * multSite, minP))
@@ -3139,11 +3202,11 @@ local function listSingleUnitViaUI(unit: any): (boolean, string)
 			local rRarity = matched and matched.info.r or unit.rarity
 			local rName = matched and matched.info.n or activeName
 			local modalPrice, modalBase, _, modalDem = computeListingPrice(rId, rRarity, realShiny, realDuped, rName)
-			if modalBase > 0 and modalBase < (tonumber(CONFIG.TrashGemThreshold) or 1000) then
+			if isUnitTrashOrIlliquid(modalBase, modalPrice, modalDem) then
 				S.skipCardRefs[card] = unit.name
 				if cancelBtn then clickGuiObj(cancelBtn, function() return findSellUnitModal(unit.name) == nil end, true, true) end
 				closeAllBlockingModals(0.40)
-				return false, "Skipped cheap unit (" .. rName .. ")"
+				return false, "Skipped trash/illiquid unit (" .. rName .. ")"
 			end
 			effectiveUnit = {
 				uid = unit.uid,
@@ -4695,27 +4758,32 @@ local function toggleContinuousHop()
 	end)
 end
 
--- Group units by display name sorted strictly from highest value down to cheapest
+-- Group units by display name sorted strictly by effective target price (never inflated marketBase on low-demand units)
 local function groupSellListByName(sellList: { any }): { any }
-	local groups: { [string]: { maxPrice: number, items: { any } } } = {}
-	local groupArr: { { maxPrice: number, items: { any } } } = {}
+	local groups: { [string]: { maxPrice: number, maxDemand: number, items: { any } } } = {}
+	local groupArr: { { maxPrice: number, maxDemand: number, items: { any } } } = {}
 	for _, u in ipairs(sellList) do
 		local key = u.name or u.itemId or tostring(u.uid)
-		local rankPrice = math.max(tonumber(u.price) or 0, tonumber(u.marketBase) or 0)
+		local rankPrice = tonumber(u.price) or tonumber(u.marketBase) or 0
+		local rankDem = tonumber(u.demand) or 3
 		local g = groups[key]
 		if not g then
-			g = { maxPrice = rankPrice, items = {} }
+			g = { maxPrice = rankPrice, maxDemand = rankDem, items = {} }
 			groups[key] = g
 			table.insert(groupArr, g)
 		end
 		if rankPrice > g.maxPrice then g.maxPrice = rankPrice end
+		if rankDem > g.maxDemand then g.maxDemand = rankDem end
 		table.insert(g.items, u)
 	end
 	for _, g in ipairs(groupArr) do
 		table.sort(g.items, function(a, b)
-			local pa = math.max(tonumber(a.price) or 0, tonumber(a.marketBase) or 0)
-			local pb = math.max(tonumber(b.price) or 0, tonumber(b.marketBase) or 0)
+			local pa = tonumber(a.price) or tonumber(a.marketBase) or 0
+			local pb = tonumber(b.price) or tonumber(b.marketBase) or 0
 			if pa ~= pb then return pa > pb end
+			local da = tonumber(a.demand) or 3
+			local db = tonumber(b.demand) or 3
+			if da ~= db then return da > db end
 			return tostring(a.uid) < tostring(b.uid)
 		end)
 	end
@@ -4724,6 +4792,7 @@ local function groupSellListByName(sellList: { any }): { any }
 			if CONFIG.SortMode == "cheap_first" then return a.maxPrice < b.maxPrice end
 			return a.maxPrice > b.maxPrice
 		end
+		if a.maxDemand ~= b.maxDemand then return a.maxDemand > b.maxDemand end
 		return (a.items[1] and a.items[1].name or "") < (b.items[1] and b.items[1].name or "")
 	end)
 	local flat = {}
@@ -4735,13 +4804,13 @@ local function groupSellListByName(sellList: { any }): { any }
 	return flat
 end
 
--- Auto-Sell Loop: 1) Scan server Buy Units & reprice -> 2) Audit -> 3) Quick-sell most expensive first -> 4) Sell <1K Gems trash for Coins
+-- Auto-Sell Loop: 1) Scan server Buy Units & reprice -> 2) Audit -> 3) Sell <10K & illiquid trash for Coins -> 4) Quick-sell liquid most expensive first
 runAutoSellerLoop = function(singlePassOnly: boolean?)
 	logMsg(string.format("Audit starting (%s, %s, step=%s)...",
 		CONFIG.Mode, CONFIG.PriceMode,
 		CONFIG.UndercutMode == "flat_500" and ("-" .. formatCompact(CONFIG.UndercutFlat)) or (math.floor(CONFIG.PriceMultiplier * 100) .. "%")))
 	while (S.running or singlePassOnly) and not RUN.cancelled do
-		if S.vvxSource ~= "live" and (os.clock() - (S.lastSiteFetchNoServerAt or 0)) >= 20 then
+		if S.vvxSource ~= "live" and (os.clock() - (S.lastSiteFetchNoServerAt or 0)) >= 8 then
 			S.lastSiteFetchNoServerAt = os.clock()
 			fetchVaultedLivePrices(false)
 		end
@@ -4762,8 +4831,14 @@ runAutoSellerLoop = function(singlePassOnly: boolean?)
 		local sellList = groupSellListByName(rawSellList)
 		local estMarketSum = 0
 		for _, u in ipairs(sellList) do estMarketSum += u.price end
-		logMsg(string.format("[AUDIT] Expensive (>=1K): %d (~%s Gems) | Cheap (<1K): %d",
+		logMsg(string.format("[AUDIT] Ликвид (>=10K): %d (~%s Gems) | Мусор (<10K/неликв): %d",
 			#sellList, formatCompact(estMarketSum), #trashList))
+
+		if (S.running or singlePassOnly) and CONFIG.SellTrashForCoins and #trashList > 0 then
+			sellTrashUnitsForCoins(trashList)
+			trashList, rawSellList = auditInventory()
+			sellList = groupSellListByName(rawSellList)
+		end
 
 		if (S.running or singlePassOnly) and #sellList > 0 then
 			if CONFIG.Mode == "booth" then
@@ -5336,7 +5411,7 @@ local row2 = Instance.new("Frame", settingsBlk)
 row2.Position = UDim2.fromOffset(10, 55)
 row2.Size = UDim2.new(1, -20, 0, 28)
 row2.BackgroundTransparency = 1
-local trashBtn, trashSt = makeSwitchBtn(row2, 0.00, 0.49, "<1K -> Coins: ON")
+local trashBtn, trashSt = makeSwitchBtn(row2, 0.00, 0.49, "<10K+Нел<=1: ON")
 local boothAutoBtn, boothAutoSt = makeSwitchBtn(row2, 0.51, 0.49, "Auto Booth: ON")
 
 local row4 = Instance.new("Frame", settingsBlk)
@@ -5458,7 +5533,18 @@ multBtn.MouseButton1Click:Connect(function()
 end)
 
 trashBtn.MouseButton1Click:Connect(function()
-	CONFIG.SellTrashForCoins = not CONFIG.SellTrashForCoins
+	if not CONFIG.SellTrashForCoins then
+		CONFIG.SellTrashForCoins = true
+		CONFIG.TrashIlliquidEnabled = true
+		CONFIG.TrashIlliquidMaxDemand = 1
+	elseif CONFIG.TrashIlliquidEnabled and (tonumber(CONFIG.TrashIlliquidMaxDemand) or 1) <= 1 then
+		CONFIG.TrashIlliquidMaxDemand = 2
+	else
+		CONFIG.SellTrashForCoins = false
+	end
+	if S.ready and not S.busyListing then
+		auditInventory()
+	end
 	saveLearnedSpec()
 	if updateUI then updateUI(true) end
 end)
@@ -5599,7 +5685,13 @@ updateUI = function(skipStatsRefresh: boolean?)
 	else
 		multBtn.Text = string.format("Rate: %d%%", math.floor(CONFIG.PriceMultiplier * 100 + 0.5))
 	end
-	trashBtn.Text = CONFIG.SellTrashForCoins and "<1K -> Coins: ON" or "<1K -> Coins: OFF"
+	if not CONFIG.SellTrashForCoins then
+		trashBtn.Text = "Мусор->Coins: OFF"
+	elseif CONFIG.TrashIlliquidEnabled and (tonumber(CONFIG.TrashIlliquidMaxDemand) or 1) >= 2 then
+		trashBtn.Text = "<10K+Нел<=2: ON"
+	else
+		trashBtn.Text = "<10K+Нел<=1: ON"
+	end
 	boothAutoBtn.Text = CONFIG.AutoTriggerAtBooth and "Auto Booth: ON" or "Auto Booth: OFF"
 	modeBtn.Text = CONFIG.Mode == "booth" and "Booth UI" or "Auction"
 	priceModeBtn.Text = CONFIG.PriceMode == "beat_lowest" and "Price: Beat Low" or "Price: Vaulted"
